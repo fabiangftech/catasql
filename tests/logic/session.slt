@@ -1,0 +1,98 @@
+# SELECT without FROM, and session settings (what drivers send on connect).
+
+query I
+SELECT 1
+----
+1
+
+query IRTT
+SELECT 3000000000, 1.5, 'hi', NULL
+----
+3000000000 1.5 hi NULL
+
+query T
+SELECT CAST('42' AS BIGINT)
+----
+42
+
+query T
+SELECT current_schema()
+----
+public
+
+statement error (22P02)
+SELECT 'abc'::int
+
+statement error (22003)
+SELECT 70000::smallint
+
+query T
+SHOW client_encoding
+----
+UTF8
+
+statement ok
+SET extra_float_digits = 3
+
+query T
+SHOW extra_float_digits
+----
+3
+
+statement ok
+SET application_name TO 'slt'
+
+query T
+SHOW application_name
+----
+slt
+
+statement ok
+RESET ALL
+
+query T
+SHOW extra_float_digits
+----
+1
+
+statement ok
+SET TIME ZONE 'UTC'
+
+statement error (42704)
+SHOW no_such_setting
+
+statement error (55P02)
+SET server_version = '1'
+
+statement error (0A000)
+SET client_encoding = 'LATIN1'
+
+# Isolation: snapshot isolation covers READ COMMITTED and REPEATABLE READ;
+# SERIALIZABLE is refused until v0.1 step 6.
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+COMMIT
+
+statement error (0A000)
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement error (0A000)
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+# A failed SET aborts the open transaction, like any other error.
+statement ok
+BEGIN
+
+statement error (42704)
+SHOW nope
+
+statement error (25P02)
+SHOW client_encoding
+
+statement ok
+ROLLBACK

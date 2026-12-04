@@ -10,16 +10,29 @@
 //! The pgwire server (step 4) drives the same [`Session`].
 
 mod exec;
+mod settings;
 
 use std::sync::Arc;
 
 use catasql_catalog::{DataType, Value};
 use catasql_core::{Env, Error, Result, SqlState};
 use catasql_parser::ast::Statement;
+use catasql_planner::Described;
 use catasql_storage::KvEngine;
 use catasql_transaction::{Transaction, TxnManager};
 
 pub use catasql_catalog;
+pub use catasql_planner::Described as Description;
+pub use settings::server_version;
+
+/// A statement prepared by [`Session::prepare`] (extended query protocol).
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    /// `None` for an empty query string.
+    pub statement: Option<Statement>,
+    /// Parameter types and result columns.
+    pub description: Described,
+}
 
 /// One open database. Share it with `Arc` and open a session per client.
 pub struct Database<E: KvEngine> {
@@ -51,6 +64,9 @@ impl<E: KvEngine> Database<E> {
         Session {
             db: Arc::clone(self),
             state: TxnState::Idle,
+            settings: settings::Settings::default(),
+            user: "catasql".to_owned(),
+            database: "catasql".to_owned(),
         }
     }
 }
@@ -102,6 +118,9 @@ enum TxnState<E: KvEngine> {
 pub struct Session<E: KvEngine> {
     db: Arc<Database<E>>,
     state: TxnState<E>,
+    settings: settings::Settings,
+    user: String,
+    database: String,
 }
 
 impl<E: KvEngine> std::fmt::Debug for Session<E> {
@@ -123,6 +142,13 @@ fn failed_txn_error() -> Error {
 }
 
 impl<E: KvEngine> Session<E> {
+    /// The authenticated user and the database name, for `current_user` and
+    /// `current_database()`.
+    pub fn set_identity(&mut self, user: impl Into<String>, database: impl Into<String>) {
+        self.user = user.into();
+        self.database = database.into();
+    }
+
     pub fn status(&self) -> TxnStatus {
         match self.state {
             TxnState::Idle => TxnStatus::Idle,
@@ -153,7 +179,7 @@ impl<E: KvEngine> Session<E> {
         };
         let mut outputs = Vec::with_capacity(statements.len());
         for stmt in &statements {
-            match self.execute_statement(stmt) {
+            match self.execute_statement(stmt, &[], &[]) {
                 Ok(o) => outputs.push(o),
                 Err(e) => return (outputs, Some(e)),
             }
@@ -168,9 +194,90 @@ impl<E: KvEngine> Session<E> {
         }
     }
 
-    fn execute_statement(&mut self, stmt: &Statement) -> Result<Output> {
+    /// Parses one statement and reports its parameter types and result
+    /// columns (extended protocol Parse/Describe). `declared` holds the
+    /// parameter types the client fixed.
+    pub fn prepare(&mut self, sql: &str, declared: &[Option<DataType>]) -> Result<Prepared> {
+        let result = self.prepare_inner(sql, declared);
+        if result.is_err() {
+            self.fail();
+        }
+        result
+    }
+
+    fn prepare_inner(&mut self, sql: &str, declared: &[Option<DataType>]) -> Result<Prepared> {
+        let mut statements = catasql_parser::parse(sql)?;
+        if statements.len() > 1 {
+            return Err(Error::new(
+                SqlState::SYNTAX_ERROR,
+                "cannot insert multiple commands into a prepared statement",
+            ));
+        }
+        let Some(statement) = statements.pop() else {
+            return Ok(Prepared {
+                statement: None,
+                description: Described {
+                    params: Vec::new(),
+                    columns: None,
+                },
+            });
+        };
+        let no_params = |columns| Described {
+            params: Vec::new(),
+            columns,
+        };
+        let description = match &statement {
+            Statement::StartTransaction { .. }
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. } => no_params(None),
+            s => match settings::Settings::describe(s) {
+                Some(columns) => no_params(columns),
+                None => match &self.state {
+                    TxnState::Failed => return Err(failed_txn_error()),
+                    TxnState::Active(txn) => {
+                        catasql_planner::describe(s, &exec::TxnCatalog(txn), declared)?
+                    }
+                    TxnState::Idle => {
+                        let txn = self.db.txns.begin();
+                        catasql_planner::describe(s, &exec::TxnCatalog(&txn), declared)?
+                    }
+                },
+            },
+        };
+        Ok(Prepared {
+            statement: Some(statement),
+            description,
+        })
+    }
+
+    /// Executes a prepared statement with bound parameter values (already
+    /// decoded; [`Prepared::description`] gives their types).
+    pub fn execute_prepared(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Output> {
+        let Some(stmt) = &prepared.statement else {
+            return Ok(Output::command("EMPTY"));
+        };
+        let types: Vec<Option<DataType>> = prepared
+            .description
+            .params
+            .iter()
+            .copied()
+            .map(Some)
+            .collect();
+        self.execute_statement(stmt, &types, params)
+    }
+
+    fn execute_statement(
+        &mut self,
+        stmt: &Statement,
+        types: &[Option<DataType>],
+        params: &[Value],
+    ) -> Result<Output> {
         match stmt {
-            Statement::StartTransaction { .. } => {
+            Statement::StartTransaction { modes, .. } => {
+                if let Err(e) = settings::check_modes(modes) {
+                    self.fail();
+                    return Err(e);
+                }
                 if let TxnState::Idle = self.state {
                     self.state = TxnState::Active(self.db.txns.begin());
                 }
@@ -193,22 +300,39 @@ impl<E: KvEngine> Session<E> {
                 self.state = TxnState::Idle;
                 Ok(Output::command("ROLLBACK"))
             }
-            _ => match &mut self.state {
-                TxnState::Failed => Err(failed_txn_error()),
-                TxnState::Active(txn) => {
-                    let result = exec::run(txn, stmt);
+            _ => {
+                if let TxnState::Failed = self.state {
+                    return Err(failed_txn_error());
+                }
+                if let Some(result) = self.settings.execute(stmt) {
                     if result.is_err() {
                         self.fail();
                     }
-                    result
+                    return result;
                 }
-                TxnState::Idle => {
-                    let mut txn = self.db.txns.begin();
-                    let output = exec::run(&mut txn, stmt)?;
-                    txn.commit()?;
-                    Ok(output)
+                let ctx = exec::Context {
+                    user: &self.user,
+                    database: &self.database,
+                    types,
+                    params,
+                };
+                match &mut self.state {
+                    TxnState::Failed => Err(failed_txn_error()),
+                    TxnState::Active(txn) => {
+                        let result = exec::run(txn, stmt, &ctx);
+                        if result.is_err() {
+                            self.fail();
+                        }
+                        result
+                    }
+                    TxnState::Idle => {
+                        let mut txn = self.db.txns.begin();
+                        let output = exec::run(&mut txn, stmt, &ctx)?;
+                        txn.commit()?;
+                        Ok(output)
+                    }
                 }
-            },
+            }
         }
     }
 }

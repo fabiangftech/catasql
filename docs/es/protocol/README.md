@@ -51,6 +51,31 @@ sequenceDiagram
 | Copy-both (extensión de streaming) | v1.0 (preview en v0.6) | Ver [streaming](/es/protocol/streaming.md) |
 | Protocolo de replicación | — | No planificado; el CDC se expone a través de topics |
 
+### Qué funciona hoy (v0.1 paso 4b)
+
+- **Simple query y extended query**, con login SCRAM-SHA-256.
+- **Los tipos de los parámetros se infieren** para `$n`, como en PostgreSQL:
+  - de la columna destino de un `INSERT`;
+  - de la columna en `WHERE col = $n`;
+  - de un cast explícito (`$1::int8`).
+
+  Si el cliente declara un tipo en `Parse`, ese tipo tiene prioridad. Un parámetro sin contexto (`SELECT $1`) falla con `42P18`.
+- **Parámetros y resultados** funcionan en formato texto y binario para `bool`, `int2`, `int4`, `int8`, `float4`/`float8` y `text`/`varchar`.
+- **`SELECT` sin `FROM`** acepta:
+  - constantes y casts;
+  - `version()`, `current_database()`, `current_schema()`, `current_user`.
+- **`SET` / `SHOW` / `RESET` / `DISCARD ALL`** funcionan sobre los parámetros de sesión.
+  - `server_version` y los demás parámetros de solo lectura fallan con `55P02`.
+  - Un `client_encoding` distinto de UTF8 falla con `0A000`.
+- **Nivel de aislamiento:**
+  - `BEGIN ISOLATION LEVEL READ COMMITTED | REPEATABLE READ` corre con snapshot isolation.
+  - `SERIALIZABLE` se rechaza (`0A000`) hasta el paso 6, en vez de debilitarse en silencio.
+- **Todavía no soportado:**
+  - límite de filas por portal (`max_rows`): se envían todas las filas de una vez;
+  - `CancelRequest`;
+  - TLS.
+- **Drivers estándar:** pgjdbc, pgx, psycopg 3 y node-postgres pasan en CI los smoke tests de `tests/conformance/stock/`.
+
 ## Configuración a nivel de sesión
 
 ```sql

@@ -6,15 +6,55 @@ use catasql_parser::ast::{
     SetExpr, Statement, TableConstraint, TableFactor, TableObject,
 };
 
-use crate::literal::{Literal, coerce, unsupported};
-use crate::{Access, CatalogReader, OutputColumn, Plan, SelectPlan};
+use crate::literal::{Literal, cast_value, coerce, natural, unsupported};
+use crate::params::Params;
+use crate::{Access, CatalogReader, OutputColumn, Plan, Scalar, SelectPlan};
 
-pub(crate) fn statement(stmt: &Statement, catalog: &dyn CatalogReader) -> Result<Plan> {
+pub(crate) fn statement(
+    stmt: &Statement,
+    catalog: &dyn CatalogReader,
+    params: &mut Params<'_>,
+) -> Result<Plan> {
     match stmt {
         Statement::CreateTable(ct) => create_table(ct),
-        Statement::Insert(ins) => insert(ins, catalog),
-        Statement::Query(q) => select(q, catalog).map(Plan::Select),
+        Statement::Insert(ins) => insert(ins, catalog, params),
+        Statement::Query(q) => select(q, catalog, params),
         other => Err(unsupported(&format!("statement `{}`", first_words(other)))),
+    }
+}
+
+/// The value of `expr` in a context that expects `target`: a literal, a
+/// parameter, or a cast of either.
+fn value(expr: &Expr, target: DataType, column: &str, params: &mut Params<'_>) -> Result<Value> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Placeholder(p) => params.resolve(Params::index(p)?, target, column),
+            _ => coerce(&Literal::from_expr(expr)?, target, column),
+        },
+        Expr::Nested(inner) => value(inner, target, column, params),
+        Expr::Cast {
+            expr: inner,
+            data_type: dt,
+            ..
+        } => {
+            let cast_to = data_type(dt)?;
+            let v = value(inner, cast_to, column, params)?;
+            cast_value(&v, target, column)
+        }
+        _ => coerce(&Literal::from_expr(expr)?, target, column),
+    }
+}
+
+/// PostgreSQL's short type name, used as the column name of a cast.
+fn short_name(dt: DataType) -> &'static str {
+    match dt {
+        DataType::Bool => "bool",
+        DataType::Int2 => "int2",
+        DataType::Int4 => "int4",
+        DataType::Int8 => "int8",
+        DataType::Float8 => "float8",
+        DataType::Text => "text",
+        DataType::Varchar(_) => "varchar",
     }
 }
 
@@ -179,7 +219,7 @@ fn create_table(ct: &CreateTable) -> Result<Plan> {
 
 // ---------------------------------------------------------------- INSERT
 
-fn insert(ins: &Insert, catalog: &dyn CatalogReader) -> Result<Plan> {
+fn insert(ins: &Insert, catalog: &dyn CatalogReader, params: &mut Params<'_>) -> Result<Plan> {
     if ins.on.is_some() || ins.returning.is_some() || !ins.assignments.is_empty() {
         return Err(unsupported("INSERT … ON CONFLICT / RETURNING / SET"));
     }
@@ -245,7 +285,7 @@ fn insert(ins: &Insert, catalog: &dyn CatalogReader) -> Result<Plan> {
         let mut row = vec![Value::Null; table.columns.len()];
         for (expr, &pos) in exprs.iter().zip(&targets) {
             let col = &table.columns[pos];
-            row[pos] = coerce(&Literal::from_expr(expr)?, col.data_type, &col.name)?;
+            row[pos] = value(expr, col.data_type, &col.name, params)?;
         }
         for (col, value) in table.columns.iter().zip(&row) {
             if value.is_null() && !col.nullable {
@@ -308,7 +348,7 @@ impl Scope<'_> {
     }
 }
 
-fn select(q: &Query, catalog: &dyn CatalogReader) -> Result<SelectPlan> {
+fn select(q: &Query, catalog: &dyn CatalogReader, params: &mut Params<'_>) -> Result<Plan> {
     if q.with.is_some()
         || q.order_by.is_some()
         || q.limit_clause.is_some()
@@ -324,12 +364,14 @@ fn select(q: &Query, catalog: &dyn CatalogReader) -> Result<SelectPlan> {
     if s.distinct.is_some() || s.having.is_some() || grouped || s.into.is_some() {
         return Err(unsupported("DISTINCT / GROUP BY / HAVING / INTO"));
     }
+    if s.from.is_empty() {
+        if s.selection.is_some() {
+            return Err(unsupported("WHERE without FROM"));
+        }
+        return constant_row(&s.projection, params);
+    }
     let [from] = s.from.as_slice() else {
-        return Err(unsupported(if s.from.is_empty() {
-            "SELECT without FROM"
-        } else {
-            "multiple FROM items"
-        }));
+        return Err(unsupported("multiple FROM items"));
     };
     if !from.joins.is_empty() {
         return Err(unsupported("JOIN"));
@@ -392,7 +434,7 @@ fn select(q: &Query, catalog: &dyn CatalogReader) -> Result<SelectPlan> {
         let mut conjuncts = Vec::new();
         split_and(selection, &mut conjuncts);
         for c in conjuncts {
-            match equality(&scope, c)? {
+            match equality(&scope, c, params)? {
                 Some(pair) => filter.push(pair),
                 None => unsatisfiable = true,
             }
@@ -409,12 +451,80 @@ fn select(q: &Query, catalog: &dyn CatalogReader) -> Result<SelectPlan> {
             .collect();
         pk.map_or(Access::Scan, Access::Get)
     };
-    Ok(SelectPlan {
+    Ok(Plan::Select(SelectPlan {
         table,
         output,
         access,
         filter,
-    })
+    }))
+}
+
+/// `SELECT expr, …` without FROM: constants, parameters, casts and a few
+/// session functions (what drivers and tools send on connect).
+fn constant_row(items: &[SelectItem], params: &mut Params<'_>) -> Result<Plan> {
+    let mut columns = Vec::with_capacity(items.len());
+    let mut row = Vec::with_capacity(items.len());
+    for item in items {
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(e) => (e, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias))),
+            other => return Err(unsupported(&format!("select item `{other}` without FROM"))),
+        };
+        let (scalar, dt, name) = scalar(expr, params)?;
+        columns.push((alias.unwrap_or(name), dt));
+        row.push(scalar);
+    }
+    Ok(Plan::Values { columns, row })
+}
+
+fn scalar(expr: &Expr, params: &mut Params<'_>) -> Result<(Scalar, DataType, String)> {
+    let unnamed = || "?column?".to_owned();
+    match expr {
+        Expr::Nested(inner) => scalar(inner, params),
+        Expr::Value(v) => match &v.value {
+            ast::Value::Placeholder(p) => {
+                let (value, dt) = params.resolve_untyped(Params::index(p)?)?;
+                Ok((Scalar::Const(value), dt, unnamed()))
+            }
+            _ => {
+                let (value, dt) = natural(&Literal::from_expr(expr)?)?;
+                Ok((Scalar::Const(value), dt, unnamed()))
+            }
+        },
+        Expr::UnaryOp { .. } => {
+            let (value, dt) = natural(&Literal::from_expr(expr)?)?;
+            Ok((Scalar::Const(value), dt, unnamed()))
+        }
+        Expr::Cast { data_type: dt, .. } => {
+            let target = data_type(dt)?;
+            let v = value(expr, target, short_name(target), params)?;
+            Ok((Scalar::Const(v), target, short_name(target).to_owned()))
+        }
+        Expr::Function(f) => {
+            let no_args = match &f.args {
+                ast::FunctionArguments::None => true,
+                ast::FunctionArguments::List(l) => l.args.is_empty(),
+                ast::FunctionArguments::Subquery(_) => false,
+            };
+            let name = f.name.to_string().to_ascii_lowercase();
+            let scalar = match name.as_str() {
+                "version" | "pg_catalog.version" => Scalar::Version,
+                "current_database" | "pg_catalog.current_database" => Scalar::CurrentDatabase,
+                "current_schema" | "pg_catalog.current_schema" => Scalar::CurrentSchema,
+                "current_user" | "session_user" | "user" => Scalar::CurrentUser,
+                _ => return Err(unsupported(&format!("function {name}()"))),
+            };
+            if !no_args {
+                return Err(Error::new(
+                    SqlState::UNDEFINED_FUNCTION,
+                    format!("function {name} does not accept arguments"),
+                ));
+            }
+            let column = name.rsplit('.').next().unwrap_or(&name).to_owned();
+            Ok((scalar, DataType::Text, column))
+        }
+        other => Err(unsupported(&format!("expression `{other}` without FROM"))),
+    }
 }
 
 fn split_and<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
@@ -434,7 +544,11 @@ fn split_and<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
 
 /// Binds `column = literal` (either side). `Ok(None)` means the predicate is
 /// never true: a NULL comparison, or a fractional number against an integer.
-fn equality(scope: &Scope<'_>, expr: &Expr) -> Result<Option<(usize, Value)>> {
+fn equality(
+    scope: &Scope<'_>,
+    expr: &Expr,
+    params: &mut Params<'_>,
+) -> Result<Option<(usize, Value)>> {
     let unsupported_predicate = || {
         unsupported(&format!(
             "predicate `{expr}` (v0.1 supports `column = literal` joined by AND)"
@@ -454,6 +568,13 @@ fn equality(scope: &Scope<'_>, expr: &Expr) -> Result<Option<(usize, Value)>> {
         _ => return Err(unsupported_predicate()),
     };
     let col = &scope.table.columns[index];
+    // Parameters and casts carry their own type: convert, NULL never matches.
+    let is_plain_literal = !matches!(other, Expr::Cast { .. })
+        && !matches!(other, Expr::Value(v) if matches!(v.value, ast::Value::Placeholder(_)));
+    if !is_plain_literal {
+        let v = value(other, col.data_type, &col.name, params)?;
+        return Ok((!v.is_null()).then_some((index, v)));
+    }
     let lit = Literal::from_expr(other)?;
     if lit == Literal::Null {
         return Ok(None);

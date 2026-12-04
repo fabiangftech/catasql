@@ -34,7 +34,13 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `crates/server` (`catasqld`): flags and env vars matching the Docker contract, bootstrap superuser on first start, graceful SIGTERM. `crates/cli`: `catasql ping`.
   - `tests/integration/tests/wire.rs`: tokio-postgres (stock driver) over SCRAM.
 
-The other crates are documented stubs. Next: step 4b (extended query with `$n` parameters, `SET`/`SHOW`, `SELECT` without `FROM` such as `SELECT 1`/`version()`, stock pgjdbc/pgx/psycopg), then 4c (`deploy/docker/` image + CI smoke test).
+- Step 4b (extended query) is done:
+  - `planner/src/params.rs`: `$n` types are inferred from context (INSERT target column, `WHERE col = $n`, casts) unless the client declares them; an untyped parameter gives `42P18`. `planner::describe` reports parameter types and result columns; `plan_with_params` binds values.
+  - `executor`: `Session::prepare`/`execute_prepared`; `settings.rs` handles `SET`/`SHOW`/`RESET`/`DISCARD ALL` and refuses `SERIALIZABLE` (`0A000`) until step 6; `SELECT` without `FROM` (constants, casts, `version()`, `current_user`, …) becomes `Plan::Values`.
+  - `protocol/src/handler.rs`: `ExtendedQueryHandler` with a `QueryParser`; parameters decoded in text or binary, results in the format each column requests. Portal `max_rows` is ignored (all rows are sent).
+  - `tests/conformance/stock/`: smoke programs for stock pgjdbc, pgx, psycopg 3 and node-postgres; `run.sh` starts a throwaway catasqld; CI job `drivers` runs all four.
+
+The other crates are documented stubs. Next: step 4c (`deploy/docker/` image + CI smoke test), then step 5 (secondary indexes, `UPDATE`/`DELETE`, constraints).
 
 **Known limitations, intentional for now:**
 
@@ -42,6 +48,7 @@ The other crates are documented stubs. Next: step 4b (extended query with `$n` p
 - On fjall, `DeleteRange` is expanded into point deletes.
 - After a failed fsync the manager refuses all further commits until the process restarts.
 - pgwire reports the SCRAM failure as `user ""` (it takes the name from the SCRAM message, which libpq leaves empty).
+- Extended query ignores `max_rows` (no `PortalSuspended`); no `CancelRequest` or TLS yet.
 - A concurrent duplicate-PK insert fails at commit with `40001` (optimistic), where PostgreSQL would block and report `23505`.
 
 **Sources of truth:**
@@ -65,7 +72,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 CATASQL_PASSWORD=pencil cargo run -p catasql-server -- --data-dir /tmp/catasql   # catasqld on 127.0.0.1:5432
 psql "postgresql://catasql:pencil@127.0.0.1:5432/catasql"                          # connect with stock psql
-cargo test -p catasql-tests --test wire               # tokio-postgres end-to-end (SCRAM, simple query)
+cargo test -p catasql-tests --test wire               # tokio-postgres end-to-end (SCRAM, simple + extended query)
+tests/conformance/stock/run.sh                        # stock pgjdbc/pgx/psycopg/node-postgres smoke (skips missing toolchains)
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, cargo-deny and nextest on Linux and macOS.

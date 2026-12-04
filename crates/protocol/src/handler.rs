@@ -2,15 +2,24 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use catasql_core::Error;
-use catasql_executor::{Database, Output, Session, TxnStatus};
+use catasql_core::{Error, SqlState};
+use catasql_executor::catasql_catalog::{DataType, Value};
+use catasql_executor::{Database, Output, Prepared, Session, TxnStatus};
 use catasql_storage::KvEngine;
 use futures::{Sink, stream};
 use pgwire::api::auth::StartupHandler;
-use pgwire::api::query::{SimpleQueryHandler, send_execution_response, send_query_response};
-use pgwire::api::results::{FieldFormat, QueryResponse, Response, Tag};
+use pgwire::api::portal::{Format, Portal};
+use pgwire::api::query::{
+    ExtendedQueryHandler, SimpleQueryHandler, send_execution_response, send_query_response,
+};
+use pgwire::api::results::{
+    DescribePortalResponse, DescribeStatementResponse, FieldInfo, QueryResponse, Response, Tag,
+};
+use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::store::PortalStore;
-use pgwire::api::{ClientInfo, ClientPortalStore, PgWireServerHandlers};
+use pgwire::api::{
+    ClientInfo, ClientPortalStore, METADATA_DATABASE, METADATA_USER, PgWireServerHandlers, Type,
+};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::response::TransactionStatus;
@@ -35,7 +44,12 @@ impl<E: KvEngine> Handlers<E> {
     pub fn new(db: Arc<Database<E>>, config: ServerConfig) -> Self {
         Self {
             startup: Arc::new(Startup::new(Arc::clone(&db), &config)),
-            query: Arc::new(QueryHandler { db }),
+            query: Arc::new(QueryHandler {
+                parser: Arc::new(Parser {
+                    db: Arc::clone(&db),
+                }),
+                db,
+            }),
         }
     }
 }
@@ -45,31 +59,57 @@ impl<E: KvEngine> PgWireServerHandlers for Handlers<E> {
         Arc::clone(&self.query)
     }
 
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        Arc::clone(&self.query)
+    }
+
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
         Arc::clone(&self.startup)
     }
-}
-
-pub(crate) struct QueryHandler<E: KvEngine> {
-    db: Arc<Database<E>>,
 }
 
 /// The executor session of one connection, kept in pgwire's per-connection
 /// extension store and dropped (rolling back any open transaction) with it.
 struct SessionSlot<E: KvEngine>(Mutex<Session<E>>);
 
-fn error_info(e: &Error) -> ErrorInfo {
-    ErrorInfo::new(
+fn session<E: KvEngine, C: ClientInfo + ?Sized>(
+    client: &C,
+    db: &Arc<Database<E>>,
+) -> Arc<SessionSlot<E>> {
+    let metadata = client.metadata();
+    let user = metadata.get(METADATA_USER).cloned().unwrap_or_default();
+    let database = metadata
+        .get(METADATA_DATABASE)
+        .cloned()
+        .unwrap_or_else(|| user.clone());
+    let db = Arc::clone(db);
+    client.session_extensions().get_or_insert_with(move || {
+        let mut s = db.session();
+        s.set_identity(user, database);
+        SessionSlot(Mutex::new(s))
+    })
+}
+
+fn user_error(e: &Error) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_owned(),
         e.state.as_str().to_owned(),
         e.message.clone(),
-    )
+    )))
 }
 
-fn to_response(output: Output) -> PgWireResult<Response> {
+fn wire_status(status: TxnStatus) -> TransactionStatus {
+    match status {
+        TxnStatus::Idle => TransactionStatus::Idle,
+        TxnStatus::InTransaction => TransactionStatus::Transaction,
+        TxnStatus::Failed => TransactionStatus::Error,
+    }
+}
+
+fn to_response(output: Output, format: &Format) -> PgWireResult<Response> {
     Ok(match output {
         Output::Rows { columns, rows } => {
-            let schema = encode::schema(&columns, FieldFormat::Text);
+            let schema = encode::schema(&columns, format);
             let types: Vec<_> = columns.iter().map(|(_, t)| *t).collect();
             let data = encode::rows(&schema, &types, rows)?;
             Response::Query(QueryResponse::new(schema, stream::iter(data)))
@@ -77,6 +117,7 @@ fn to_response(output: Output) -> PgWireResult<Response> {
         Output::Command { tag, rows } => match tag.as_str() {
             "BEGIN" => Response::TransactionStart(Tag::new("BEGIN")),
             "COMMIT" | "ROLLBACK" => Response::TransactionEnd(Tag::new(&tag)),
+            "EMPTY" => Response::EmptyQuery,
             t if t.starts_with("INSERT") => {
                 Response::Execution(Tag::new("INSERT").with_oid(0).with_rows(rows as usize))
             }
@@ -85,11 +126,161 @@ fn to_response(output: Output) -> PgWireResult<Response> {
     })
 }
 
-fn wire_status(status: TxnStatus) -> TransactionStatus {
-    match status {
-        TxnStatus::Idle => TransactionStatus::Idle,
-        TxnStatus::InTransaction => TransactionStatus::Transaction,
-        TxnStatus::Failed => TransactionStatus::Error,
+// ------------------------------------------------------------ extended query
+
+/// A parsed statement with its parameter types as seen on the wire.
+#[derive(Debug, Clone)]
+pub struct Statement {
+    prepared: Arc<Prepared>,
+    /// Client-declared type where given, else the inferred one.
+    wire_params: Vec<Type>,
+}
+
+/// Client-declared wire type → CataSQL type, for inference. `None` lets the
+/// server infer from context.
+fn declared_type(t: &Type) -> Option<DataType> {
+    match *t {
+        Type::BOOL => Some(DataType::Bool),
+        Type::INT2 => Some(DataType::Int2),
+        Type::INT4 => Some(DataType::Int4),
+        Type::INT8 => Some(DataType::Int8),
+        Type::FLOAT4 | Type::FLOAT8 => Some(DataType::Float8),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => Some(DataType::Text),
+        _ => None,
+    }
+}
+
+pub(crate) struct Parser<E: KvEngine> {
+    db: Arc<Database<E>>,
+}
+
+#[async_trait]
+impl<E: KvEngine> QueryParser for Parser<E> {
+    type Statement = Statement;
+
+    async fn parse_sql<C>(
+        &self,
+        client: &C,
+        sql: &str,
+        types: &[Option<Type>],
+    ) -> PgWireResult<Option<Statement>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        let declared: Vec<Option<DataType>> = types
+            .iter()
+            .map(|t| t.as_ref().and_then(declared_type))
+            .collect();
+        let slot = session(client, &self.db);
+        // Describe only reads the catalog; it never waits for fsync.
+        let prepared = slot
+            .0
+            .lock()
+            .expect("session lock poisoned")
+            .prepare(sql, &declared)
+            .map_err(|e| user_error(&e))?;
+        let wire_params = prepared
+            .description
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, dt)| match types.get(i).cloned().flatten() {
+                Some(t) if t != Type::UNKNOWN => t,
+                _ => encode::pg_type(*dt),
+            })
+            .collect();
+        Ok(Some(Statement {
+            prepared: Arc::new(prepared),
+            wire_params,
+        }))
+    }
+
+    fn get_parameter_types(&self, stmt: &Statement) -> PgWireResult<Vec<Type>> {
+        Ok(stmt.wire_params.clone())
+    }
+
+    fn get_result_schema(
+        &self,
+        stmt: &Statement,
+        format: Option<&Format>,
+    ) -> PgWireResult<Vec<FieldInfo>> {
+        Ok(match &stmt.prepared.description.columns {
+            Some(columns) => {
+                encode::schema(columns, format.unwrap_or(&Format::UnifiedText)).to_vec()
+            }
+            None => Vec::new(),
+        })
+    }
+}
+
+fn decode_param(portal: &Portal<Statement>, i: usize, ty: &Type) -> PgWireResult<Value> {
+    let bad = |e: PgWireError| {
+        user_error(&Error::new(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            format!("invalid value for parameter ${}: {e}", i + 1),
+        ))
+    };
+    let v = match *ty {
+        Type::BOOL => portal
+            .parameter::<bool>(i, ty)
+            .map_err(bad)?
+            .map(Value::Bool),
+        Type::INT2 => portal
+            .parameter::<i16>(i, ty)
+            .map_err(bad)?
+            .map(|v| Value::Int(v.into())),
+        Type::INT4 => portal
+            .parameter::<i32>(i, ty)
+            .map_err(bad)?
+            .map(|v| Value::Int(v.into())),
+        Type::INT8 => portal.parameter::<i64>(i, ty).map_err(bad)?.map(Value::Int),
+        Type::FLOAT4 => portal
+            .parameter::<f32>(i, ty)
+            .map_err(bad)?
+            .map(|v| Value::Float(v.into())),
+        Type::FLOAT8 => portal
+            .parameter::<f64>(i, ty)
+            .map_err(bad)?
+            .map(Value::Float),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => portal
+            .parameter::<String>(i, ty)
+            .map_err(bad)?
+            .map(Value::Text),
+        ref other => {
+            return Err(user_error(&Error::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!(
+                    "parameter ${} has type {other}, which is not supported yet",
+                    i + 1
+                ),
+            )));
+        }
+    };
+    Ok(v.unwrap_or(Value::Null))
+}
+
+pub(crate) struct QueryHandler<E: KvEngine> {
+    db: Arc<Database<E>>,
+    parser: Arc<Parser<E>>,
+}
+
+impl<E: KvEngine> QueryHandler<E> {
+    /// Runs `f` on the connection's session in a blocking thread (commits
+    /// wait for fsync) and returns its result with the session status.
+    async fn with_session<C, T, F>(&self, client: &C, f: F) -> PgWireResult<(T, TxnStatus)>
+    where
+        C: ClientInfo + ?Sized,
+        T: Send + 'static,
+        F: FnOnce(&mut Session<E>) -> T + Send + 'static,
+    {
+        let slot = session(client, &self.db);
+        tokio::task::spawn_blocking(move || {
+            let mut s = slot.0.lock().expect("session lock poisoned");
+            let out = f(&mut s);
+            (out, s.status())
+        })
+        .await
+        .map_err(|e| PgWireError::ApiError(Box::new(e)))
     }
 }
 
@@ -102,23 +293,13 @@ impl<E: KvEngine> SimpleQueryHandler for QueryHandler<E> {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let db = Arc::clone(&self.db);
-        let slot = client
-            .session_extensions()
-            .get_or_insert_with(move || SessionSlot(Mutex::new(db.session())));
         let sql = query.to_owned();
-        // Commits block until fsync: keep them off the async workers.
-        let (outputs, error, status) = tokio::task::spawn_blocking(move || {
-            let mut session = slot.0.lock().expect("session lock poisoned");
-            let (outputs, error) = session.execute_partial(&sql);
-            (outputs, error, session.status())
-        })
-        .await
-        .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-
+        let ((outputs, error), status) = self
+            .with_session(client, move |s| s.execute_partial(&sql))
+            .await?;
         let responses = outputs
             .into_iter()
-            .map(to_response)
+            .map(|o| to_response(o, &Format::UnifiedText))
             .collect::<PgWireResult<Vec<_>>>()?;
         let Some(error) = error else {
             return Ok(responses);
@@ -138,6 +319,87 @@ impl<E: KvEngine> SimpleQueryHandler for QueryHandler<E> {
             }
         }
         client.set_transaction_status(wire_status(status));
-        Err(PgWireError::UserError(Box::new(error_info(&error))))
+        Err(user_error(&error))
+    }
+}
+
+#[async_trait]
+impl<E: KvEngine> ExtendedQueryHandler for QueryHandler<E> {
+    type Statement = Statement;
+    type QueryParser = Parser<E>;
+
+    fn query_parser(&self) -> Arc<Self::QueryParser> {
+        Arc::clone(&self.parser)
+    }
+
+    async fn do_describe_statement<C>(
+        &self,
+        _client: &mut C,
+        target: &StoredStatement<Statement>,
+    ) -> PgWireResult<DescribeStatementResponse>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let stmt = &target.statement;
+        Ok(DescribeStatementResponse::new(
+            stmt.wire_params.clone(),
+            self.parser.get_result_schema(stmt, None)?,
+        ))
+    }
+
+    async fn do_describe_portal<C>(
+        &self,
+        _client: &mut C,
+        target: &Portal<Statement>,
+    ) -> PgWireResult<DescribePortalResponse>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        Ok(DescribePortalResponse::new(self.parser.get_result_schema(
+            &target.statement.statement,
+            Some(&target.result_column_format),
+        )?))
+    }
+
+    async fn do_query<C>(
+        &self,
+        client: &mut C,
+        portal: &Portal<Statement>,
+        _max_rows: usize,
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let stmt = &portal.statement.statement;
+        if stmt.prepared.statement.is_none() {
+            return Ok(Response::EmptyQuery);
+        }
+        let params = stmt
+            .wire_params
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| decode_param(portal, i, ty))
+            .collect::<PgWireResult<Vec<_>>>()?;
+        let prepared = Arc::clone(&stmt.prepared);
+        // max_rows (portal suspension) is not supported yet: all rows are sent.
+        let (result, status) = self
+            .with_session(client, move |s| s.execute_prepared(&prepared, &params))
+            .await?;
+        match result {
+            Ok(output) => to_response(output, &portal.result_column_format),
+            Err(e) => {
+                client.set_transaction_status(wire_status(status));
+                Err(user_error(&e))
+            }
+        }
     }
 }

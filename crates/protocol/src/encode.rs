@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use catasql_executor::catasql_catalog::{DataType, Value};
 use pgwire::api::Type;
+use pgwire::api::portal::Format;
 use pgwire::api::results::{DataRowEncoder, FieldFormat, FieldInfo};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
@@ -12,11 +13,14 @@ pub(crate) fn pg_type(dt: DataType) -> Type {
     Type::from_oid(dt.pg_oid()).unwrap_or(Type::TEXT)
 }
 
-pub(crate) fn schema(columns: &[(String, DataType)], format: FieldFormat) -> Arc<Vec<FieldInfo>> {
+pub(crate) fn schema(columns: &[(String, DataType)], format: &Format) -> Arc<Vec<FieldInfo>> {
     Arc::new(
         columns
             .iter()
-            .map(|(name, dt)| FieldInfo::new(name.clone(), None, None, pg_type(*dt), format))
+            .enumerate()
+            .map(|(i, (name, dt))| {
+                FieldInfo::new(name.clone(), None, None, pg_type(*dt), format.format_for(i))
+            })
             .collect(),
     )
 }

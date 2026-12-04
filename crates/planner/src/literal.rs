@@ -115,6 +115,63 @@ pub(crate) fn coerce(lit: &Literal, ty: DataType, column: &str) -> Result<Value>
     }
 }
 
+/// Converts an already typed value (a bound parameter or a cast result) to
+/// `ty`, with PostgreSQL's assignment-cast rules.
+pub(crate) fn cast_value(v: &Value, ty: DataType, column: &str) -> Result<Value> {
+    match (v, ty) {
+        (Value::Null, _) => Ok(Value::Null),
+        (Value::Int(i), t) if t.is_integer() => check_int_range(*i, t),
+        (Value::Int(i), DataType::Float8) => Ok(Value::Float(*i as f64)),
+        (Value::Float(x), t) if t.is_integer() => {
+            if x.is_finite() {
+                number_to_int(&x.to_string(), t)
+            } else {
+                Err(out_of_range(t))
+            }
+        }
+        (Value::Float(x), DataType::Float8) => Ok(Value::Float(*x)),
+        (Value::Bool(b), DataType::Bool) => Ok(Value::Bool(*b)),
+        (Value::Text(s), t) => coerce(&Literal::Str(s.clone()), t, column),
+        (v, t) if t.is_string() => coerce(&Literal::Str(v.to_string()), t, column),
+        (v, t) => Err(Error::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!(
+                "column \"{column}\" is of type {t} but expression is of type {}",
+                value_type_name(v)
+            ),
+        )),
+    }
+}
+
+fn value_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "unknown",
+        Value::Bool(_) => "boolean",
+        Value::Int(_) => "bigint",
+        Value::Float(_) => "double precision",
+        Value::Text(_) => "text",
+    }
+}
+
+/// Type of an untyped literal in a context without a target type
+/// (`SELECT 1`): `integer`, `bigint`, `double precision` (PostgreSQL would
+/// say `numeric`), `text` or `boolean`.
+pub(crate) fn natural(lit: &Literal) -> Result<(Value, DataType)> {
+    Ok(match lit {
+        Literal::Null => (Value::Null, DataType::Text),
+        Literal::Bool(b) => (Value::Bool(*b), DataType::Bool),
+        Literal::Str(s) => (Value::Text(s.clone()), DataType::Text),
+        Literal::Number(n) => match n.parse::<i64>() {
+            Ok(i) if i32::try_from(i).is_ok() => (Value::Int(i), DataType::Int4),
+            Ok(i) => (Value::Int(i), DataType::Int8),
+            Err(_) => {
+                let x: f64 = n.parse().map_err(|_| invalid_input(DataType::Float8, n))?;
+                (Value::Float(x), DataType::Float8)
+            }
+        },
+    })
+}
+
 fn number_to_int(n: &str, ty: DataType) -> Result<Value> {
     if let Ok(i) = n.parse::<i64>() {
         return check_int_range(i, ty);

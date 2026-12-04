@@ -8,6 +8,7 @@
 
 mod bind;
 mod literal;
+mod params;
 
 use catasql_catalog::{Column, DataType, TableDef, Value};
 use catasql_core::Result;
@@ -32,6 +33,30 @@ pub enum Plan {
         rows: Vec<Vec<Value>>,
     },
     Select(SelectPlan),
+    /// `SELECT …` without FROM: one row.
+    Values {
+        columns: Vec<(String, DataType)>,
+        row: Vec<Scalar>,
+    },
+}
+
+/// A value computed at execution time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Scalar {
+    Const(Value),
+    Version,
+    CurrentDatabase,
+    CurrentSchema,
+    CurrentUser,
+}
+
+/// What Describe reports for a statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Described {
+    /// Type of each parameter, `$1` first.
+    pub params: Vec<DataType>,
+    /// Result columns, or `None` for statements that return no rows.
+    pub columns: Option<Vec<(String, DataType)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,8 +85,44 @@ pub enum Access {
     Empty,
 }
 
-/// Binds one statement. Transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`)
-/// is handled by the session and never reaches the planner.
+/// Binds one statement without parameters. Transaction control and
+/// `SET`/`SHOW` are handled by the session and never reach the planner.
 pub fn plan(stmt: &Statement, catalog: &dyn CatalogReader) -> Result<Plan> {
-    bind::statement(stmt, catalog)
+    plan_with_params(stmt, catalog, &[], &[])
+}
+
+/// Binds one statement with parameter values. `types` are the parameter
+/// types reported by [`describe`] (or declared by the client).
+pub fn plan_with_params(
+    stmt: &Statement,
+    catalog: &dyn CatalogReader,
+    types: &[Option<DataType>],
+    values: &[Value],
+) -> Result<Plan> {
+    bind::statement(stmt, catalog, &mut params::Params::bind(types, values))
+}
+
+/// Infers parameter types and result columns (Parse/Describe). `declared`
+/// holds the types the client fixed; the rest come from context.
+pub fn describe(
+    stmt: &Statement,
+    catalog: &dyn CatalogReader,
+    declared: &[Option<DataType>],
+) -> Result<Described> {
+    let mut params = params::Params::infer(declared);
+    let plan = bind::statement(stmt, catalog, &mut params)?;
+    let columns = match plan {
+        Plan::Select(s) => Some(
+            s.output
+                .iter()
+                .map(|c| (c.name.clone(), c.data_type))
+                .collect(),
+        ),
+        Plan::Values { columns, .. } => Some(columns),
+        Plan::CreateTable { .. } | Plan::Insert { .. } => None,
+    };
+    Ok(Described {
+        params: params.finish()?,
+        columns,
+    })
 }

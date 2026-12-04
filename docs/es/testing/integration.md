@@ -84,3 +84,14 @@ flowchart LR
 | `streaming/` | Flujo de créditos, keepalive, revocación, fallback de versión de protocolo |
 | `errors/` | Mapeo de SQLSTATE + código `CQ` |
 | `stock/` | Los mismos casos se ejecutan con pgjdbc, pg, psycopg y pgx **estándar** (sin wrapper) para resguardar la compatibilidad L1/L2 |
+
+> **Hoy:** `tests/conformance/stock/` tiene un programa de smoke test por driver estándar: `java/` (pgjdbc), `go/` (pgx v5), `python/` (psycopg 3) y `typescript/` (node-postgres). Los cuatro corren el mismo escenario:
+>
+> - login SCRAM;
+> - un `INSERT` preparado con tipos de parámetros inferidos;
+> - una lectura por PK;
+> - `NULL` e `Infinity`;
+> - el SQLSTATE `23505`;
+> - un rollback.
+>
+> `tests/conformance/stock/run.sh` levanta un `catasqld` desechable y corre cada driver cuyo toolchain esté instalado. CI corre los cuatro. El corpus YAML reemplazará estos programas cuando existan los wrappers.

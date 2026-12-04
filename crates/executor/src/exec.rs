@@ -1,13 +1,21 @@
-use catasql_catalog::{TableDef, Value};
+use catasql_catalog::{DataType, TableDef, Value};
 use catasql_core::{Error, Result, SqlState};
 use catasql_parser::ast::Statement;
-use catasql_planner::{Access, CatalogReader, Plan, SelectPlan};
+use catasql_planner::{Access, CatalogReader, Plan, Scalar, SelectPlan};
 use catasql_storage::{Keyspace, KvEngine};
 use catasql_transaction::Transaction;
 
 use crate::Output;
 
-struct TxnCatalog<'a, E: KvEngine>(&'a Transaction<E>);
+pub(crate) struct TxnCatalog<'a, E: KvEngine>(pub(crate) &'a Transaction<E>);
+
+/// Per-statement inputs from the session.
+pub(crate) struct Context<'a> {
+    pub(crate) user: &'a str,
+    pub(crate) database: &'a str,
+    pub(crate) types: &'a [Option<DataType>],
+    pub(crate) params: &'a [Value],
+}
 
 impl<E: KvEngine> CatalogReader for TxnCatalog<'_, E> {
     fn table(&self, name: &str) -> Result<Option<TableDef>> {
@@ -15,8 +23,12 @@ impl<E: KvEngine> CatalogReader for TxnCatalog<'_, E> {
     }
 }
 
-pub(crate) fn run<E: KvEngine>(txn: &mut Transaction<E>, stmt: &Statement) -> Result<Output> {
-    let plan = catasql_planner::plan(stmt, &TxnCatalog(txn))?;
+pub(crate) fn run<E: KvEngine>(
+    txn: &mut Transaction<E>,
+    stmt: &Statement,
+    ctx: &Context<'_>,
+) -> Result<Output> {
+    let plan = catasql_planner::plan_with_params(stmt, &TxnCatalog(txn), ctx.types, ctx.params)?;
     match plan {
         Plan::CreateTable {
             name,
@@ -50,6 +62,23 @@ pub(crate) fn run<E: KvEngine>(txn: &mut Transaction<E>, stmt: &Statement) -> Re
             })
         }
         Plan::Select(plan) => select(txn, &plan),
+        Plan::Values { columns, row } => Ok(Output::Rows {
+            columns,
+            rows: vec![
+                row.into_iter()
+                    .map(|s| match s {
+                        Scalar::Const(v) => v,
+                        Scalar::Version => Value::Text(format!(
+                            "PostgreSQL {} on CataSQL",
+                            crate::settings::server_version()
+                        )),
+                        Scalar::CurrentDatabase => Value::Text(ctx.database.to_owned()),
+                        Scalar::CurrentSchema => Value::Text("public".to_owned()),
+                        Scalar::CurrentUser => Value::Text(ctx.user.to_owned()),
+                    })
+                    .collect(),
+            ],
+        }),
     }
 }
 

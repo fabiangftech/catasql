@@ -89,7 +89,10 @@ statement error (0A000)
 SELECT * FROM t WHERE id > 1
 
 statement error (0A000)
-SELECT 1
+SELECT 1 WHERE true
+
+statement error (0A000)
+SELECT now()
 
 # Nothing above changed the table.
 query IT

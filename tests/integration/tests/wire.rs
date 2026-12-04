@@ -223,3 +223,166 @@ async fn transactions_and_conflicts_between_connections() {
         ]
     );
 }
+
+// ------------------------------------------------------------ extended query
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_statements_with_parameters() {
+    let server = start().await;
+    let client = connect(server.port, "alice", "s3cret", "catasql")
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, qty INT, price DOUBLE PRECISION, ok BOOLEAN)",
+        )
+        .await
+        .unwrap();
+
+    // Parameter types are inferred from the target columns (Describe).
+    let insert = client
+        .prepare("INSERT INTO items VALUES ($1, $2, $3, $4, $5)")
+        .await
+        .unwrap();
+    let types: Vec<String> = insert
+        .params()
+        .iter()
+        .map(|t| t.name().to_owned())
+        .collect();
+    assert_eq!(types, ["int8", "text", "int4", "float8", "bool"]);
+    assert_eq!(
+        client
+            .execute(&insert, &[&1i64, &"apple", &10i32, &1.5f64, &true])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        client
+            .execute(
+                &insert,
+                &[&2i64, &"pear", &None::<i32>, &f64::INFINITY, &None::<bool>]
+            )
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Point lookup with a parameter; binary result columns decode to Rust types.
+    let row = client
+        .query_one(
+            "SELECT id, name, qty, price, ok FROM items WHERE id = $1",
+            &[&2i64],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+    assert_eq!(row.get::<_, &str>(1), "pear");
+    assert_eq!(row.get::<_, Option<i32>>(2), None);
+    assert_eq!(row.get::<_, f64>(3), f64::INFINITY);
+    assert_eq!(row.get::<_, Option<bool>>(4), None);
+
+    let rows = client
+        .query("SELECT id FROM items WHERE name = $1", &[&"apple"])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.get::<_, i64>(0)).collect::<Vec<_>>(),
+        [1]
+    );
+
+    // Errors keep their SQLSTATE in the extended protocol too.
+    let err = client
+        .execute(&insert, &[&1i64, &"dup", &0i32, &0f64, &false])
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "23505");
+    let err = client
+        .execute(&insert, &[&9i64, &None::<&str>, &0i32, &0f64, &false])
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "23502");
+
+    // A transaction driven by the client library.
+    let mut client = client;
+    let tx = client.transaction().await.unwrap();
+    tx.execute(
+        "INSERT INTO items (id, name) VALUES ($1, $2)",
+        &[&3i64, &"fig"],
+    )
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(
+        client
+            .query_opt("SELECT id FROM items WHERE id = $1", &[&3i64])
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn driver_startup_queries() {
+    let server = start().await;
+    let client = connect(server.port, "alice", "s3cret", "catasql")
+        .await
+        .unwrap();
+
+    let row = client.query_one("SELECT 1", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i32>(0), 1);
+    assert_eq!(row.columns()[0].name(), "?column?");
+
+    let row = client
+        .query_one(
+            "SELECT current_user, current_database(), version(), $1::int8 AS n",
+            &[&42i64],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "alice");
+    assert_eq!(row.get::<_, &str>(1), "catasql");
+    assert!(
+        row.get::<_, &str>(2)
+            .starts_with("PostgreSQL 16.0 (CataSQL ")
+    );
+    assert_eq!(row.get::<_, i64>(3), 42);
+    assert_eq!(row.columns()[3].name(), "n");
+
+    // SET / SHOW / RESET.
+    client
+        .batch_execute("SET application_name = 'wire-test'")
+        .await
+        .unwrap();
+    let row = client
+        .query_one("SHOW application_name", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "wire-test");
+    client
+        .batch_execute("RESET application_name")
+        .await
+        .unwrap();
+    let row = client.query_one("SHOW server_version", &[]).await.unwrap();
+    assert!(row.get::<_, &str>(0).starts_with("16.0"));
+
+    // An untyped parameter with no context cannot be inferred.
+    assert_eq!(
+        sqlstate(&client.prepare("SELECT $1").await.unwrap_err()),
+        "42P18"
+    );
+    // SERIALIZABLE is refused until it is real (v0.1 step 6).
+    assert_eq!(
+        sqlstate(
+            &client
+                .batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+                .await
+                .unwrap_err()
+        ),
+        "0A000"
+    );
+    client
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; COMMIT")
+        .await
+        .unwrap();
+}

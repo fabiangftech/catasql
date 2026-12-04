@@ -4,8 +4,10 @@
 //!   ([`catasql_security`]), or `trust` for local development.
 //! - **Simple query:** each connection owns one executor [`Session`]; SQL
 //!   runs on a blocking thread because commits wait for fsync.
-//! - **Extended query** (parse/bind/execute with `$n` parameters) is v0.1
-//!   step 4b; the CataSQL streaming extension comes in v0.2.
+//! - **Extended query:** Parse/Describe infer `$n` parameter types from
+//!   context; Bind/Execute decode parameters (text or binary) and honour the
+//!   requested result formats. Portal suspension (`max_rows`) is not
+//!   supported yet. The CataSQL streaming extension comes in v0.2.
 //!
 //! Errors keep their SQLSTATE. `ReadyForQuery` reports the session's real
 //! transaction state (`I`, `T`, `E`), including after a failed `COMMIT`.
@@ -40,10 +42,9 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// `server_version` as reported to clients: a real PostgreSQL version
-    /// first, so drivers enable the right features.
+    /// `server_version` as reported to clients.
     pub fn server_version() -> String {
-        format!("16.0 (CataSQL {})", catasql_core::VERSION)
+        catasql_executor::server_version()
     }
 }
 

@@ -51,6 +51,31 @@ sequenceDiagram
 | Copy-both (streaming extension) | v1.0 (v0.6 preview) | See [streaming](/en/protocol/streaming.md) |
 | Replication protocol | — | Not planned; CDC is exposed through topics |
 
+### What works today (v0.1 step 4b)
+
+- **Simple and extended query**, with SCRAM-SHA-256 login.
+- **Parameter types are inferred** for `$n`, as PostgreSQL does:
+  - from the target column of an `INSERT`;
+  - from the column in `WHERE col = $n`;
+  - from an explicit cast (`$1::int8`).
+
+  A type the client declares in `Parse` takes precedence. A parameter with no context (`SELECT $1`) fails with `42P18`.
+- **Parameters and results** work in text and binary format for `bool`, `int2`, `int4`, `int8`, `float4`/`float8` and `text`/`varchar`.
+- **`SELECT` without `FROM`** handles:
+  - constants and casts;
+  - `version()`, `current_database()`, `current_schema()`, `current_user`.
+- **`SET` / `SHOW` / `RESET` / `DISCARD ALL`** work on session parameters.
+  - `server_version` and the other read-only parameters fail with `55P02`.
+  - Any `client_encoding` other than UTF8 fails with `0A000`.
+- **Isolation level:**
+  - `BEGIN ISOLATION LEVEL READ COMMITTED | REPEATABLE READ` runs under snapshot isolation.
+  - `SERIALIZABLE` is refused (`0A000`) until step 6, rather than silently weakened.
+- **Not yet supported:**
+  - portal row limits (`max_rows`): every row is sent at once;
+  - `CancelRequest`;
+  - TLS.
+- **Stock drivers:** pgjdbc, pgx, psycopg 3 and node-postgres pass the smoke tests in `tests/conformance/stock/` in CI.
+
 ## Session-level settings
 
 ```sql
