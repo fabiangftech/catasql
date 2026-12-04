@@ -1,0 +1,57 @@
+- [Inicio](/es/)
+- **Visión general**
+  - [Visión y alcance](/es/overview/)
+- **Investigación**
+  - [Resumen y método](/es/research/)
+  - [Almacenamiento y MVCC](/es/research/storage.md)
+  - [Protocolo y drivers](/es/research/protocol.md)
+  - [Reglas, eventos y workflows](/es/research/engines.md)
+  - [Distribución](/es/research/distribution.md)
+  - [Pruebas y benchmarking](/es/research/testing.md)
+- **Especificación**
+  - [Convenciones](/es/specification/)
+  - [Catálogo de funcionalidades](/es/specification/features.md)
+  - [Gramática (EBNF)](/es/specification/grammar.md)
+  - [Garantías](/es/specification/guarantees.md)
+  - [Errores y SQLSTATE](/es/specification/errors.md)
+  - [Catálogo del sistema](/es/specification/catalog.md)
+- **Arquitectura**
+  - [Visión general del sistema](/es/architecture/)
+  - [Transacciones y MVCC](/es/architecture/transactions.md)
+  - [Almacenamiento](/es/architecture/storage.md)
+  - [Motor de eventos](/es/architecture/events.md)
+  - [Motor de reglas](/es/architecture/rules.md)
+  - [Workflows](/es/architecture/workflows.md)
+  - [Clúster](/es/architecture/cluster.md)
+  - [Seguridad](/es/architecture/security.md)
+- **Protocolo**
+  - [Wire protocol](/es/protocol/)
+  - [Extensión de streaming](/es/protocol/streaming.md)
+- **Drivers**
+  - [Estrategia y matriz](/es/drivers/)
+  - [Java (JDBC)](/es/drivers/java.md)
+  - [TypeScript](/es/drivers/typescript.md)
+  - [Python](/es/drivers/python.md)
+  - [Go](/es/drivers/go.md)
+  - [Rust](/es/drivers/rust.md)
+- **Repositorio**
+  - [Estructura y rutas](/es/repository/)
+  - [Convenciones](/es/repository/conventions.md)
+- **Pruebas**
+  - [Estrategia](/es/testing/)
+  - [Integración y conformidad](/es/testing/integration.md)
+  - [Estrés y benchmarks](/es/testing/stress.md)
+- **Roadmap**
+  - [Versiones e hitos](/es/roadmap/)
+- **Decisiones**
+  - [Índice de ADR](/es/decisions/)
+  - [0001 Rust + Tokio](/es/decisions/0001-rust.md)
+  - [0002 Almacenamiento y MVCC](/es/decisions/0002-storage.md)
+  - [0003 Wire protocol](/es/decisions/0003-protocol.md)
+  - [0004 Drivers](/es/decisions/0004-drivers.md)
+  - [0005 Log de eventos](/es/decisions/0005-events.md)
+  - [0006 Motor de reglas](/es/decisions/0006-rules.md)
+  - [0007 Workflows](/es/decisions/0007-workflows.md)
+  - [0008 Pruebas por simulación](/es/decisions/0008-testing.md)
+  - [0009 Repositorio](/es/decisions/0009-repository.md)
+  - [0010 Distribución](/es/decisions/0010-distribution.md)

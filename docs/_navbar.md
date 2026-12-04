@@ -1,0 +1,3 @@
+- Language / Idioma
+  - [:gb: English](/en/)
+  - [:es: Español](/es/)
