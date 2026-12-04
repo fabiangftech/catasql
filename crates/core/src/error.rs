@@ -1,0 +1,96 @@
+//! SQLSTATE-coded errors.
+//!
+//! PostgreSQL codes are reused whenever the meaning matches; CataSQL-specific
+//! conditions use class `CQ`. Catalog:
+//! <https://fabiangftech.github.io/catasql/#/en/specification/errors>
+
+use std::fmt;
+
+/// A five-character SQLSTATE.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SqlState([u8; 5]);
+
+impl SqlState {
+    pub const fn new(code: &[u8; 5]) -> Self {
+        Self(*code)
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("SQLSTATE is ASCII")
+    }
+
+    /// `true` for errors where the client may safely retry the transaction.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            &self.0,
+            b"40001" | b"40P01" | b"CQ014" | b"CQ041" | b"CQ060"
+        )
+    }
+
+    // PostgreSQL classes reused by CataSQL.
+    pub const UNIQUE_VIOLATION: SqlState = SqlState::new(b"23505");
+    pub const NOT_NULL_VIOLATION: SqlState = SqlState::new(b"23502");
+    pub const CHECK_VIOLATION: SqlState = SqlState::new(b"23514");
+    pub const READ_ONLY_SQL_TRANSACTION: SqlState = SqlState::new(b"25006");
+    pub const SERIALIZATION_FAILURE: SqlState = SqlState::new(b"40001");
+    pub const SYNTAX_ERROR: SqlState = SqlState::new(b"42601");
+    pub const UNDEFINED_TABLE: SqlState = SqlState::new(b"42P01");
+    pub const UNDEFINED_COLUMN: SqlState = SqlState::new(b"42703");
+    pub const QUERY_CANCELED: SqlState = SqlState::new(b"57014");
+    pub const FEATURE_NOT_SUPPORTED: SqlState = SqlState::new(b"0A000");
+    pub const INTERNAL_ERROR: SqlState = SqlState::new(b"XX000");
+    pub const DATA_CORRUPTED: SqlState = SqlState::new(b"XX001");
+    pub const IO_ERROR: SqlState = SqlState::new(b"58030");
+}
+
+impl fmt::Debug for SqlState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Display for SqlState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The error type returned across CataSQL crates.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{state}: {message}")]
+pub struct Error {
+    pub state: SqlState,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(state: SqlState, message: impl Into<String>) -> Self {
+        Self {
+            state,
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(SqlState::INTERNAL_ERROR, message)
+    }
+
+    pub fn corrupted(message: impl Into<String>) -> Self {
+        Self::new(SqlState::DATA_CORRUPTED, message)
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_and_retry() {
+        let e = Error::new(SqlState::SERIALIZATION_FAILURE, "write conflict");
+        assert_eq!(e.to_string(), "40001: write conflict");
+        assert!(e.state.is_retryable());
+        assert!(!SqlState::UNIQUE_VIOLATION.is_retryable());
+    }
+}

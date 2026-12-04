@@ -1,0 +1,18 @@
+[package]
+name = "catasql-tests"
+description = "CataSQL end-to-end tests (embedded and, later, over the wire)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+catasql-core.workspace = true
+
+[dev-dependencies]
+catasql-storage.workspace = true
+
+[lints]
+workspace = true

@@ -2,14 +2,51 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Language
+
+- **Talk to the user in Spanish.** This covers chat replies, questions, summaries and status updates.
+- **Write in English:** code, identifiers, comments, rustdoc, commit messages, PR descriptions, and your internal reasoning.
+- **Docs are the exception.** They are bilingual: every change goes to both `docs/en` (English) and `docs/es` (Spanish).
+
 ## Current state
 
-The repository is in the **design phase**. There is no Rust code, no drivers and no tests yet: only the documentation site in `docs/`.
+v0.1 has started. The Rust workspace exists, and step 1 of the v0.1 build order (`docs/en/lifecycle/README.md`) is done:
 
-- **Functional source of truth:** `docs/rfcs/0001-feature-specification.md`. It is in Spanish, has 94 feature groups, and uses the older name "CataDB" (treat it as a synonym of CataSQL).
-- **Technical design:** `docs/en/` and `docs/es/`.
+- `crates/core`: `Env` (clock + seeded RNG), HLC-shaped `Timestamp`/`HlcClock`, SQLSTATE `Error`.
+- `crates/storage`: the `KvEngine`/`KvSnapshot` traits, `MemoryEngine`, and the memcomparable key codec in `codec.rs` (tags + `row_key`/`event_key`).
 
-When code is added, it must follow the planned layout in `docs/en/repository/README.md`, and the decisions in `docs/en/decisions/` (ADRs 0001–0010).
+The other crates are documented stubs. The next step is the fjall backend, the commit sequencer and MVCC reads (in `storage` and `transaction`). Drivers, `infra/` and the remaining test folders do not exist yet.
+
+**Sources of truth:**
+
+- Functional: `docs/rfcs/0001-feature-specification.md`. It is in Spanish and uses the older name "CataDB" (a synonym of CataSQL).
+- Technical design: `docs/en/` and `docs/es/`, plus the ADRs in `docs/en/decisions/`.
+
+## Commands
+
+The toolchain is pinned in `rust-toolchain.toml` (1.100.1, edition 2024), and rustup installs it automatically.
+
+```bash
+cargo build --workspace
+cargo test --workspace                              # CI uses: cargo nextest run --workspace
+cargo test -p catasql-storage                       # one crate
+cargo test -p catasql-storage codec::tests::roundtrip   # one test
+cargo test -p catasql-tests --test mvcc_storage     # one integration test file
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+cargo run -p catasql-server                         # catasqld (placeholder binary for now)
+```
+
+CI (`.github/workflows/ci.yml`) runs fmt, clippy, cargo-deny and nextest on Linux and macOS.
+
+## Rust workspace rules
+
+- **Workspace-wide lints** (`[workspace.lints]`): `unsafe_code = "forbid"` and `clippy::disallowed_methods = "deny"`. Every crate opts in with `[lints] workspace = true`.
+- **`clippy.toml` denies** `Instant::now`, `SystemTime::now` and `thread::sleep`. Time goes through `Env::clock`. The only sanctioned call site is `crates/core/src/env/real.rs`. This keeps deterministic simulation possible (ADR 0008).
+- `SeededRng` is **not** cryptographically secure. Secrets must come from a CSPRNG in `security`.
+- **New crates:** each one is a folder `crates/<word>` with the package name `catasql-<word>`. Add it to `[workspace] members`. Add it to `[workspace.dependencies]` only once another crate depends on it (cargo warns about unused entries).
+- **Dependency direction:** dependencies point down, and `core` depends on nothing internal (graph in `docs/en/repository/README.md`). `storage` never knows about SQL.
+- **Key encodings must stay memcomparable.** Any change to `codec.rs` needs its property tests (order preservation and round-trip) to keep passing.
 
 ## Docs site
 

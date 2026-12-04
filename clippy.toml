@@ -1,0 +1,7 @@
+# Determinism rule (ADR 0008): time and sleeping go through catasql_core::env::Env.
+# Only the real adapters in crates/core/src/env/real.rs may call these.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "use Env::clock (deterministic simulation)" },
+    { path = "std::time::SystemTime::now", reason = "use Env::clock (deterministic simulation)" },
+    { path = "std::thread::sleep", reason = "use Env::clock (deterministic simulation)" },
+]

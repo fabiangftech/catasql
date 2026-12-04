@@ -1,0 +1,18 @@
+[package]
+name = "catasql-server"
+description = "CataSQL server (catasqld)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "catasqld"
+path = "src/main.rs"
+
+[dependencies]
+catasql-core.workspace = true
+
+[lints]
+workspace = true
