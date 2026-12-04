@@ -26,3 +26,18 @@ dist-ssr
 .env
 # Rust
 /target
+
+# Ephemeral infra runs and Terraform state
+infra/runs/
+**/.terraform/
+*.tfstate*
+
+# Secrets that must never be committed
+.env.*
+!.env.example
+*.tfvars
+*.tfvars.json
+.terraformrc
+terraform.rc
+*.pem
+*.key

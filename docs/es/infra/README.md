@@ -32,6 +32,7 @@ infra/
 │   ├── control/             # nodo de control de Jepsen
 │   └── artifacts/           # bucket S3 para binarios y resultados (reglas de ciclo de vida)
 ├── stacks/
+│   ├── check/               # ciclo interno completo (fmt, clippy, tests, kill -9) en una máquina de build
 │   ├── bench/               # 1 nodo + 1–2 loadgen, tenancy dedicada opcional
 │   ├── stress/              # caídas / LazyFS / dm-flakey (1 nodo, spot)
 │   ├── soak/                # carga mixta de 24 h (1 nodo + loadgen)
@@ -85,6 +86,23 @@ make -C infra all     STACK=bench  SCENARIO=tpcc-w100          # up → run → 
 ```
 
 Cada ejecución usa su propio **workspace de Terraform** (`<stack>-<run_id>`), así que las ejecuciones en paralelo nunca comparten estado.
+
+### Lo que existe hoy (v0.1)
+
+Solo están implementados el stack `check` y los módulos `network` y `node`. Sirven para llevar el ciclo interno local a una máquina más grande:
+
+```bash
+make -C infra all STACK=check        # up → run → collect → down; down siempre se ejecuta
+make -C infra down RUN_ID=<id>       # destruye una ejecución que quedó viva
+```
+
+- **Código:** el árbol de trabajo se sube como tarball, incluidos los archivos sin commitear y excluido `.env`. No hace falta hacer push antes.
+- **Máquina:** `c7i.2xlarge`, Ubuntu 24.04, en una VPC creada para la ejecución (una subnet pública), así que la cuenta no necesita VPC por defecto. Una ejecución completa tarda unos 3 minutos, más ~1 minuto de `up` y `down`. El toolchain sale de `rust-toolchain.toml`.
+- **Pasos:** `infra/scripts/check.sh` corre fmt, clippy, `cargo test --workspace` y 30 ciclos de kill -9.
+- **Estado y logs:** cada ejecución guarda su estado local de Terraform y sus logs en `infra/runs/<run_id>/` (ignorado por git). El backend en S3 y los workspaces llegan con el ciclo nocturno.
+- **Vista previa:** `make -C infra plan` muestra qué se crearía, sin crear nada.
+- **Acceso:** SSH con una clave por ejecución que genera Terraform. El puerto 22 solo se abre a la IP pública del operador, y la clave se borra en `down`. SSM reemplaza a SSH cuando el módulo `network` tenga subnets privadas.
+- **Protecciones:** `down` siempre se ejecuta; la instancia se termina sola a los 120 minutos; todos los recursos llevan el tag `expires_at`.
 
 ## Protecciones contra máquinas olvidadas
 

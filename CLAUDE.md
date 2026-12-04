@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Current state
 
-v0.1 is in progress. Steps 1–2 of the build order (`docs/en/lifecycle/README.md`) are done:
+v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.md`) are done:
 
 - `crates/core`: `Env` (clock + seeded RNG), HLC-shaped `Timestamp`/`HlcClock`, SQLSTATE `Error`.
 - `crates/storage`:
@@ -22,15 +22,20 @@ v0.1 is in progress. Steps 1–2 of the build order (`docs/en/lifecycle/README.m
   - snapshot reads with read-your-own-writes, and `scan_prefix`;
   - a single sequencer thread that does group commit (one fsynced batch per group) and first-committer-wins conflicts (`40001`);
   - `last_commit_ts` recovery.
-- `tests/integration`: the MVCC storage test, plus the kill -9 durability test (`tests/crash.rs` drives the `crashwriter` binary).
+- `crates/catalog`: `TableDef`/`Column`/`DataType`/`Value`; tables are MVCC rows in the `meta` keyspace (transactional DDL), rows are postcard-encoded at `t ‖ table_id ‖ pk`.
+- `crates/parser` (sqlparser 0.64, PostgreSQL dialect) → `crates/planner` (binder, PG-style literal coercion) → `crates/executor` (`Database` + `Session`: autocommit, `BEGIN`/`COMMIT`/`ROLLBACK`, failed state `25P02`).
+  - SQL today: `CREATE TABLE` (PK required), `INSERT … VALUES`, single-table `SELECT` with `col = literal AND …` (point get when the PK is fixed, else scan + filter). Everything else returns `0A000`.
+- `tests/integration`: MVCC storage test, kill -9 durability test (`tests/crash.rs` drives the `crashwriter` binary), SQL persistence test, and the slt runner (`tests/logic.rs`).
+- `tests/logic/*.slt`: sqllogictest files, run on both `MemoryEngine` and fjall. Match errors by SQLSTATE: `statement error (23505)`. Use `connection <name>` for multi-session tests.
 
-The other crates are documented stubs. The next step (3) is the catalog plus `CREATE TABLE` and `INSERT`/`SELECT` by PK (embedded).
+The other crates are documented stubs. The next step (4) is the pgwire server (SCRAM, simple + extended query).
 
 **Known limitations, intentional for now:**
 
 - Isolation is snapshot isolation; SERIALIZABLE arrives in step 6.
 - On fjall, `DeleteRange` is expanded into point deletes.
 - After a failed fsync the manager refuses all further commits until the process restarts.
+- A concurrent duplicate-PK insert fails at commit with `40001` (optimistic), where PostgreSQL would block and report `23505`.
 
 **Sources of truth:**
 
@@ -47,6 +52,7 @@ cargo test --workspace                              # CI uses: cargo nextest run
 cargo test -p catasql-storage                       # one crate
 cargo test -p catasql-storage codec::tests::roundtrip   # one test
 cargo test -p catasql-tests --test mvcc_storage     # one integration test file
+cargo test -p catasql-tests --test logic             # SQL logic tests (tests/logic/*.slt)
 CATASQL_CRASH_CYCLES=30 CATASQL_SEED=7 cargo test -p catasql-tests --test crash -- --nocapture   # kill -9 durability
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
@@ -128,6 +134,7 @@ These ideas span many docs pages:
   - `stacks/`: `bench`, `stress`, `soak`, `jepsen`, `fuzz`;
   - `scripts/` and `images/`.
 - Planned entry point: `make -C infra all STACK=<stack> SCENARIO=<name>` (up → run → collect → down). Every resource is tagged with `expires_at`, and destroy must run even when the run fails.
+- **Implemented today:** `make -C infra all STACK=check` uploads the working tree (uncommitted files included, `.env` excluded) to one ephemeral `c7i.2xlarge` and runs fmt, clippy, all tests and 30 kill -9 cycles, then destroys it. Use it when the local machine is short on disk or CPU. Logs and per-run local state go to `infra/runs/<run_id>/`; `make -C infra down RUN_ID=<id>` cleans up a leftover run.
 - **AWS credentials** are in the root `.env`, which is git-ignored and loaded by `infra/Makefile`. Never read, print or commit it. CI uses GitHub OIDC → IAM role, never static keys.
 - The build/test cycle has four loops: inner (local) → PR (GitHub Actions) → nightly (AWS) → release (Jepsen + 24 h soak + exit criteria). See `docs/en/lifecycle/README.md`, `docs/en/infra/README.md` and ADR 0011.
 
