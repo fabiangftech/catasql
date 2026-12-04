@@ -121,6 +121,9 @@ fn to_response(output: Output, format: &Format) -> PgWireResult<Response> {
             t if t.starts_with("INSERT") => {
                 Response::Execution(Tag::new("INSERT").with_oid(0).with_rows(rows as usize))
             }
+            t if t.starts_with("UPDATE ") || t.starts_with("DELETE ") => {
+                Response::Execution(Tag::new(&t[..6]).with_rows(rows as usize))
+            }
             t => Response::Execution(Tag::new(t)),
         },
     })

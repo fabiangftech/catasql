@@ -64,6 +64,13 @@ sequenceDiagram
 
 **v0.1 implementation:** to detect write-write conflicts, the sequencer checks the newest committed version of each written key in a fresh storage snapshot, plus the keys already written by earlier transactions of the same group. No extra in-memory structure is needed. Once read-set validation lands (SERIALIZABLE, step 6), a sliding **recent-writes index** (`key → last commit_ts`), bounded by the oldest active `read_ts`, can replace the storage lookups.
 
+**Read checks (v0.1 step 5).** A transaction can also declare reads its commit depends on: one key (`validate_key`) or every key under a prefix (`validate_prefix`). If another transaction committed a write there after `read_ts`, the commit fails with `40001`. Two uses exist today:
+
+- **DML depends on its table definition.** Every `INSERT`/`UPDATE`/`DELETE` validates the table's catalog entry, so a write planned against an old schema (for example, before an index existed) cannot commit after the DDL that changed it.
+- **DDL that copies data validates the copied range.** `CREATE INDEX` validates the table's row prefix, and `DROP TABLE`/`DROP INDEX` validate what they delete, so a row committed concurrently cannot be missed by the backfill.
+
+SERIALIZABLE (step 6) will use the same mechanism for the read set of ordinary queries.
+
 ## Unified atomicity
 
 Every effect of a transaction lands in the same batch:
@@ -94,6 +101,14 @@ flowchart LR
 | Phantoms (G2) | possible | possible | ✗ |
 
 ✗ = prevented.
+
+**Measured today (v0.1 step 5).** `tests/isolation/hermitage.slt` runs the [Hermitage](https://github.com/ept/hermitage) scenarios on both storage engines. Both READ COMMITTED and REPEATABLE READ run as snapshot isolation (stronger than the READ COMMITTED column, which the standard allows), and the results match PostgreSQL REPEATABLE READ:
+
+| Prevented | Allowed |
+|---|---|
+| G0, G1a, G1b, G1c, OTV, PMP, P4, G-single | G2-item (write skew), G2 |
+
+SERIALIZABLE is refused with `0A000` until step 6. One difference from PostgreSQL: where PostgreSQL blocks the second writer of a row until the first finishes, CataSQL lets it continue and fails it with `40001` at `COMMIT`. The anomaly is prevented either way.
 
 ## Idempotency (`BEGIN WITH IDEMPOTENCY KEY`)
 

@@ -57,8 +57,9 @@ INSERT INTO misc VALUES ('d', true, 0, 'abcd')
 statement error (22P02)
 INSERT INTO misc VALUES ('d', 'maybe', 0, NULL)
 
+# No assignment cast from integer to boolean (PostgreSQL has one to text).
 statement error (42804)
-INSERT INTO misc VALUES (1, true, 0, NULL)
+INSERT INTO misc VALUES ('d', 1, 0, NULL)
 
 statement error (42883)
 SELECT k FROM misc WHERE k = 1

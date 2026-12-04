@@ -64,6 +64,13 @@ sequenceDiagram
 
 **Implementación v0.1:** para detectar conflictos escritura-escritura, el secuenciador revisa la versión confirmada más reciente de cada clave escrita en un snapshot nuevo del almacenamiento, además de las claves que ya escribieron las transacciones anteriores del mismo grupo. No hace falta ninguna estructura extra en memoria. Cuando llegue la validación del read set (SERIALIZABLE, paso 6), un **índice de escrituras recientes** deslizante (`key → last commit_ts`), acotado por el `read_ts` activo más antiguo, puede reemplazar las consultas al almacenamiento.
 
+**Validación de lecturas (v0.1 paso 5).** Una transacción también puede declarar lecturas de las que depende su commit: una clave (`validate_key`) o todas las claves bajo un prefijo (`validate_prefix`). Si otra transacción hizo commit de una escritura ahí después de `read_ts`, el commit falla con `40001`. Hoy tiene dos usos:
+
+- **El DML depende de la definición de su tabla.** Cada `INSERT`/`UPDATE`/`DELETE` valida la entrada de su tabla en el catálogo, así que una escritura planificada con un esquema viejo (por ejemplo, antes de que existiera un índice) no puede hacer commit después del DDL que lo cambió.
+- **El DDL que copia datos valida el rango copiado.** `CREATE INDEX` valida el prefijo de filas de la tabla, y `DROP TABLE`/`DROP INDEX` validan lo que borran, así que el backfill no puede perder una fila confirmada en paralelo.
+
+SERIALIZABLE (paso 6) usará el mismo mecanismo para el read set de las consultas normales.
+
 ## Atomicidad unificada
 
 Todos los efectos de una transacción terminan en el mismo batch:
@@ -94,6 +101,14 @@ flowchart LR
 | Fantasmas (G2) | posible | posible | ✗ |
 
 ✗ = prevenida.
+
+**Medido hoy (v0.1 paso 5).** `tests/isolation/hermitage.slt` ejecuta los escenarios de [Hermitage](https://github.com/ept/hermitage) sobre ambos motores de almacenamiento. READ COMMITTED y REPEATABLE READ corren ambos como snapshot isolation (más fuerte que la columna READ COMMITTED, algo que el estándar permite), y los resultados coinciden con PostgreSQL REPEATABLE READ:
+
+| Prevenidas | Permitidas |
+|---|---|
+| G0, G1a, G1b, G1c, OTV, PMP, P4, G-single | G2-item (write skew), G2 |
+
+SERIALIZABLE se rechaza con `0A000` hasta el paso 6. Una diferencia con PostgreSQL: donde PostgreSQL bloquea al segundo escritor de una fila hasta que el primero termina, CataSQL lo deja continuar y lo hace fallar con `40001` en el `COMMIT`. La anomalía se previene igual.
 
 ## Idempotencia (`BEGIN WITH IDEMPOTENCY KEY`)
 

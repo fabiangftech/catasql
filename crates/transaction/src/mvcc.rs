@@ -80,6 +80,22 @@ pub(crate) fn latest_commit_ts(
 }
 
 /// Meta key holding the last durable commit timestamp.
+/// `true` if any version of any key under `prefix` was committed after `ts`.
+pub(crate) fn any_commit_after(
+    snap: &impl KvSnapshot,
+    ks: Keyspace,
+    prefix: &[u8],
+    ts: Timestamp,
+) -> Result<bool> {
+    for item in snap.scan(ks, KeyRange::prefix(prefix.to_vec())) {
+        let (vkey, _) = item?;
+        if split_version_key(&vkey)?.1 > ts {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn last_commit_key() -> Vec<u8> {
     let mut w = KeyWriter::with_tag(tag::META);
     w.str("last_commit_ts");

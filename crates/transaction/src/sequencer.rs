@@ -15,7 +15,7 @@ use catasql_core::{Env, Error, HlcClock, Result, SqlState, Timestamp};
 use catasql_storage::{Durability, Keyspace, KvEngine, KvSnapshot, WriteBatch};
 
 use crate::mvcc;
-use crate::txn::{Transaction, WriteSet};
+use crate::txn::{ReadCheck, Transaction, WriteSet};
 
 /// Upper bound on transactions per group commit.
 const MAX_GROUP: usize = 256;
@@ -25,6 +25,7 @@ const QUEUE_DEPTH: usize = 1024;
 pub(crate) struct CommitRequest {
     pub(crate) read_ts: Timestamp,
     pub(crate) writes: WriteSet,
+    pub(crate) reads: Vec<ReadCheck>,
     pub(crate) reply: SyncSender<Result<Timestamp>>,
 }
 
@@ -233,8 +234,9 @@ fn commit_group<E: KvEngine>(
     }
 }
 
-/// `Some(())` if any key of `req` was committed after `req.read_ts`, either
-/// on disk or by an earlier transaction of the same group.
+/// `Some(())` if any key `req` writes, or any read it depends on, was
+/// committed after `req.read_ts`, either on disk or by an earlier transaction
+/// of the same group.
 fn find_conflict(
     snap: &impl KvSnapshot,
     written: &HashSet<(Keyspace, Vec<u8>)>,
@@ -247,6 +249,23 @@ fn find_conflict(
         if let Some(ts) = mvcc::latest_commit_ts(snap, *ks, key)?
             && ts > req.read_ts
         {
+            return Ok(Some(()));
+        }
+    }
+    for check in &req.reads {
+        let changed = match check {
+            ReadCheck::Key(ks, key) => {
+                written.contains(&(*ks, key.clone()))
+                    || mvcc::latest_commit_ts(snap, *ks, key)?.is_some_and(|ts| ts > req.read_ts)
+            }
+            ReadCheck::Prefix(ks, prefix) => {
+                written
+                    .iter()
+                    .any(|(wks, key)| wks == ks && key.starts_with(prefix))
+                    || mvcc::any_commit_after(snap, *ks, prefix, req.read_ts)?
+            }
+        };
+        if changed {
             return Ok(Some(()));
         }
     }

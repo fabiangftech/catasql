@@ -87,6 +87,11 @@ impl<'a> Params<'a> {
         Ok((v, ty))
     }
 
+    /// Whether any `$n` was referenced.
+    pub(crate) fn used(&self) -> bool {
+        self.max_index > 0
+    }
+
     /// Parameter types after inference; every `$n` up to the highest one
     /// used (or declared) must have a type.
     pub(crate) fn finish(self) -> Result<Vec<DataType>> {

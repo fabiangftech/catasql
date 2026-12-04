@@ -24,7 +24,7 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `last_commit_ts` recovery.
 - `crates/catalog`: `TableDef`/`Column`/`DataType`/`Value`; tables are MVCC rows in the `meta` keyspace (transactional DDL), rows are postcard-encoded at `t ‖ table_id ‖ pk`.
 - `crates/parser` (sqlparser 0.64, PostgreSQL dialect) → `crates/planner` (binder, PG-style literal coercion) → `crates/executor` (`Database` + `Session`: autocommit, `BEGIN`/`COMMIT`/`ROLLBACK`, failed state `25P02`).
-  - SQL today: `CREATE TABLE` (PK required), `INSERT … VALUES`, single-table `SELECT` with `col = literal AND …` (point get when the PK is fixed, else scan + filter). Everything else returns `0A000`.
+  - SQL at step 3: `CREATE TABLE` (PK required), `INSERT … VALUES`, `SELECT` by PK (extended in step 5, below).
 - `tests/integration`: MVCC storage test, kill -9 durability test (`tests/crash.rs` drives the `crashwriter` binary), SQL persistence test, and the slt runner (`tests/logic.rs`).
 - `tests/logic/*.slt`: sqllogictest files, run on both `MemoryEngine` and fjall. Match errors by SQLSTATE: `statement error (23505)`. Use `connection <name>` for multi-session tests.
 
@@ -47,11 +47,26 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
 
 - `crates/client` (first slice): `Client::connect("catasql://…")`; `postgresql://` and libpq strings are accepted for compatibility. Typed `Error::sqlstate()`/`is_retryable()`, `transaction_with_retry` (retries on `40001`), and `Deref` to `tokio_postgres::Client`. Docs and examples lead with `catasql://`.
 
-The other crates are documented stubs. Next: step 5 (secondary indexes, `UPDATE`/`DELETE`, constraints).
+- Step 5 (indexes, `UPDATE`/`DELETE`, constraints) is done:
+  - `transaction`: read checks. `Transaction::validate_key` and `validate_prefix` make the commit fail with `40001` if someone committed there after `read_ts`. DML validates its table's catalog key (`catalog::depend_on_table`), and `CREATE INDEX`/`DROP` validate the ranges they copy or delete. Step 6 (SERIALIZABLE) builds on this.
+  - `catalog`:
+    - `TableDef` has `checks` (SQL text) and `indexes` (`IndexDef`), and `Column` has `default` (SQL text).
+    - Index entries live in the `index` keyspace: `u ‖ id ‖ values` for unique indexes, `i ‖ id ‖ values ‖ row key` for non-unique ones, and an entry with a NULL takes the non-unique layout. The value is the row key.
+    - Tables and indexes share one name space; ids come from `next_table_id`.
+  - `planner/src/expr.rs`: typed `Expr` (binding + evaluation). Untyped literals and `$n` take their type from context; integer overflow gives `22003` and division by zero `22012`; logic is three-valued. `bind.rs` picks the access path: PK get, then the index with the most leading columns fixed by `col = const` (a fully fixed unique index wins), then a scan. The filter is always re-applied.
+  - `executor/src/exec.rs`: row and index writes go in the same write set. Constraints are checked per row (NOT NULL → CHECK → PK/UNIQUE). `UPDATE`/`DELETE` collect the matching rows first, and an UPDATE always writes a new version so concurrent updates conflict.
+  - Tests:
+    - `tests/logic/{dml,constraints,indexes}.slt`;
+    - `tests/isolation/hermitage.slt`, the Hermitage matrix, which matches PostgreSQL REPEATABLE READ (the slt runner reads both folders);
+    - planner access-path unit tests.
+
+The other crates are documented stubs. Next: step 6 (SERIALIZABLE: read-set validation on top of read checks), then step 7 (joins, aggregates, `EXPLAIN`).
 
 **Known limitations, intentional for now:**
 
-- Isolation is snapshot isolation; SERIALIZABLE arrives in step 6.
+- Isolation is snapshot isolation; SERIALIZABLE arrives in step 6. A writer that PostgreSQL would block instead continues and fails with `40001` at COMMIT.
+- The catalog is postcard-encoded with no format version: data directories from before step 5 cannot be read (pre-release, no migration).
+- No foreign keys, `RETURNING`, `ON CONFLICT`, `ALTER TABLE`, joins, `ORDER BY` or aggregates yet. Float columns cannot be keys or indexed.
 - On fjall, `DeleteRange` is expanded into point deletes.
 - After a failed fsync the manager refuses all further commits until the process restarts.
 - pgwire reports the SCRAM failure as `user ""` (it takes the name from the SCRAM message, which libpq leaves empty).

@@ -38,6 +38,7 @@ impl SqlState {
 
     // PostgreSQL classes reused by CataSQL.
     pub const UNIQUE_VIOLATION: SqlState = SqlState::new(b"23505");
+    pub const DUPLICATE_OBJECT: SqlState = SqlState::new(b"42710");
     pub const NOT_NULL_VIOLATION: SqlState = SqlState::new(b"23502");
     pub const CHECK_VIOLATION: SqlState = SqlState::new(b"23514");
     pub const READ_ONLY_SQL_TRANSACTION: SqlState = SqlState::new(b"25006");

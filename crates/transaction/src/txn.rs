@@ -11,6 +11,14 @@ use crate::sequencer::{CommitRequest, Shared};
 /// Buffered write: `Some(value)` = put, `None` = delete.
 pub(crate) type WriteSet = BTreeMap<(Keyspace, Vec<u8>), Option<Vec<u8>>>;
 
+/// A read the commit depends on: if another transaction committed a write
+/// there after this transaction's snapshot, the commit fails with `40001`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReadCheck {
+    Key(Keyspace, Vec<u8>),
+    Prefix(Keyspace, Vec<u8>),
+}
+
 /// A snapshot-isolated transaction. Dropping it without calling
 /// [`commit`](Self::commit) rolls it back (nothing was written).
 pub struct Transaction<E: KvEngine> {
@@ -18,6 +26,7 @@ pub struct Transaction<E: KvEngine> {
     snap: E::Snapshot,
     read_ts: Timestamp,
     writes: WriteSet,
+    reads: Vec<ReadCheck>,
 }
 
 impl<E: KvEngine> std::fmt::Debug for Transaction<E> {
@@ -40,6 +49,7 @@ impl<E: KvEngine> Transaction<E> {
             snap,
             read_ts,
             writes: WriteSet::new(),
+            reads: Vec::new(),
         }
     }
 
@@ -81,6 +91,27 @@ impl<E: KvEngine> Transaction<E> {
             .collect())
     }
 
+    /// Makes the commit fail with `40001` if another transaction commits a
+    /// write to `key` after this transaction's snapshot. Used for catalog
+    /// entries: DML that read a table definition must not commit after a
+    /// concurrent DDL changed it.
+    pub fn validate_key(&mut self, ks: Keyspace, key: &[u8]) {
+        let check = ReadCheck::Key(ks, key.to_vec());
+        if !self.reads.contains(&check) {
+            self.reads.push(check);
+        }
+    }
+
+    /// Like [`Transaction::validate_key`] for every key under `prefix`.
+    /// The check scans the prefix at commit time, so it is meant for DDL
+    /// (an index backfill must not miss rows committed concurrently).
+    pub fn validate_prefix(&mut self, ks: Keyspace, prefix: &[u8]) {
+        let check = ReadCheck::Prefix(ks, prefix.to_vec());
+        if !self.reads.contains(&check) {
+            self.reads.push(check);
+        }
+    }
+
     pub fn put(&mut self, ks: Keyspace, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.writes.insert((ks, key.into()), Some(value.into()));
     }
@@ -102,6 +133,7 @@ impl<E: KvEngine> Transaction<E> {
         let request = CommitRequest {
             read_ts: self.read_ts,
             writes: self.writes,
+            reads: self.reads,
             reply: reply_tx,
         };
         self.shared.submit(request)?;

@@ -1,0 +1,601 @@
+# Hermitage isolation matrix (https://github.com/ept/hermitage), PostgreSQL
+# "repeatable read" scenarios, run against CataSQL's snapshot isolation.
+#
+# Expected: G0, G1a, G1b, G1c, OTV, PMP, P4 and G-single are prevented;
+# G2-item (write skew) and G2 are allowed, exactly as in PostgreSQL
+# REPEATABLE READ. SERIALIZABLE (v0.1 step 6) will prevent them too.
+#
+# Difference from PostgreSQL: where PostgreSQL blocks the second writer of a
+# row until the first one finishes, CataSQL lets it continue (optimistic
+# concurrency) and fails it with 40001 at COMMIT. The anomaly is prevented
+# either way; only the statement that reports it differs.
+
+statement ok
+CREATE TABLE test (id INT PRIMARY KEY, value INT)
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G0: write cycles
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+statement ok
+UPDATE test SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE test SET value = 12 WHERE id = 1
+
+connection t1
+statement ok
+UPDATE test SET value = 21 WHERE id = 2
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement ok
+UPDATE test SET value = 22 WHERE id = 2
+
+connection t2
+statement error (40001)
+COMMIT
+
+query II rowsort
+SELECT * FROM test
+----
+1 11
+2 21
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G1a: aborted reads
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+statement ok
+UPDATE test SET value = 101 WHERE id = 1
+
+connection t2
+query II rowsort
+SELECT * FROM test
+----
+1 10
+2 20
+
+connection t1
+statement ok
+ROLLBACK
+
+connection t2
+query II rowsort
+SELECT * FROM test
+----
+1 10
+2 20
+
+connection t2
+statement ok
+COMMIT
+
+# ------------------------------------------------------------ G1b: intermediate reads
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+statement ok
+UPDATE test SET value = 101 WHERE id = 1
+
+connection t2
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t1
+statement ok
+UPDATE test SET value = 11 WHERE id = 1
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t2
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G1c: circular information flow
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+statement ok
+UPDATE test SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE test SET value = 22 WHERE id = 2
+
+connection t1
+query II
+SELECT * FROM test WHERE id = 2
+----
+2 20
+
+connection t2
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ OTV: observed transaction vanishes
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+statement ok
+UPDATE test SET value = 11 WHERE id = 1
+
+connection t1
+statement ok
+UPDATE test SET value = 19 WHERE id = 2
+
+connection t2
+statement ok
+UPDATE test SET value = 12 WHERE id = 1
+
+connection t1
+statement ok
+COMMIT
+
+connection t3
+statement ok
+BEGIN
+
+connection t3
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 11
+
+connection t2
+statement ok
+UPDATE test SET value = 18 WHERE id = 2
+
+connection t3
+query II
+SELECT * FROM test WHERE id = 2
+----
+2 19
+
+connection t2
+statement error (40001)
+COMMIT
+
+connection t3
+query II rowsort
+SELECT * FROM test
+----
+1 11
+2 19
+
+connection t3
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ PMP: predicate many preceders
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+query II
+SELECT * FROM test WHERE value = 30
+----
+
+connection t2
+statement ok
+INSERT INTO test VALUES (3, 30)
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+query II
+SELECT * FROM test WHERE value % 3 = 0
+----
+
+connection t1
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ PMP with write predicates
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+statement count 2
+UPDATE test SET value = value + 10
+
+connection t2
+query II
+SELECT * FROM test WHERE value = 20
+----
+2 20
+
+connection t2
+statement count 1
+DELETE FROM test WHERE value = 20
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement error (40001)
+COMMIT
+
+query II rowsort
+SELECT * FROM test
+----
+1 20
+2 30
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ P4: lost update
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t2
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t1
+statement ok
+UPDATE test SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE test SET value = 11 WHERE id = 1
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement error (40001)
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G-single: read skew
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t2
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t2
+query II
+SELECT * FROM test WHERE id = 2
+----
+2 20
+
+connection t2
+statement ok
+UPDATE test SET value = 12 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE test SET value = 18 WHERE id = 2
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+query II
+SELECT * FROM test WHERE id = 2
+----
+2 20
+
+connection t1
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G-single with predicate dependencies
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+query II rowsort
+SELECT * FROM test WHERE value % 5 = 0
+----
+1 10
+2 20
+
+connection t2
+statement count 1
+UPDATE test SET value = 12 WHERE value = 10
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+query II
+SELECT * FROM test WHERE value % 3 = 0
+----
+
+connection t1
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G-single with a write
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+query II
+SELECT * FROM test WHERE id = 1
+----
+1 10
+
+connection t2
+statement ok
+UPDATE test SET value = 12 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE test SET value = 18 WHERE id = 2
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+statement count 1
+DELETE FROM test WHERE value = 20
+
+connection t1
+statement error (40001)
+COMMIT
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G2-item: write skew (ALLOWED)
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+query II rowsort
+SELECT * FROM test WHERE id IN (1, 2)
+----
+1 10
+2 20
+
+connection t2
+query II rowsort
+SELECT * FROM test WHERE id IN (1, 2)
+----
+1 10
+2 20
+
+connection t1
+statement ok
+UPDATE test SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE test SET value = 21 WHERE id = 2
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement ok
+COMMIT
+
+query II rowsort
+SELECT * FROM test
+----
+1 11
+2 21
+
+statement ok
+DELETE FROM test
+
+statement ok
+INSERT INTO test VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G2: anti-dependency cycles (ALLOWED)
+connection t1
+statement ok
+BEGIN
+
+connection t2
+statement ok
+BEGIN
+
+connection t1
+query II
+SELECT * FROM test WHERE value % 3 = 0
+----
+
+connection t2
+query II
+SELECT * FROM test WHERE value % 3 = 0
+----
+
+connection t1
+statement ok
+INSERT INTO test VALUES (3, 30)
+
+connection t2
+statement ok
+INSERT INTO test VALUES (4, 42)
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement ok
+COMMIT
+
+query II rowsort
+SELECT * FROM test
+----
+1 10
+2 20
+3 30
+4 42

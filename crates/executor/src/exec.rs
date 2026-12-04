@@ -1,13 +1,35 @@
-use catasql_catalog::{DataType, TableDef, Value};
+//! Executes plans inside one transaction.
+//!
+//! A row and its index entries are written in the same write set, so they
+//! commit (or vanish) together. Constraints are checked row by row, as
+//! PostgreSQL does for non-deferrable constraints: NOT NULL, then CHECK, then
+//! the primary key and UNIQUE indexes. Every DML statement calls
+//! [`catasql_catalog::depend_on_table`], so it fails with `40001` if a
+//! concurrent DDL changes the table before it commits.
+
+use catasql_catalog::{DataType, IndexDef, TableDef, Value};
 use catasql_core::{Error, Result, SqlState};
 use catasql_parser::ast::Statement;
-use catasql_planner::{Access, CatalogReader, Plan, Scalar, SelectPlan};
+use catasql_planner::{
+    Access, BoundCheck, CatalogReader, EvalContext, Plan, Scan, SelectPlan, Source,
+};
 use catasql_storage::{Keyspace, KvEngine};
 use catasql_transaction::Transaction;
 
 use crate::Output;
 
 pub(crate) struct TxnCatalog<'a, E: KvEngine>(pub(crate) &'a Transaction<E>);
+
+impl<E: KvEngine> CatalogReader for TxnCatalog<'_, E> {
+    fn table(&self, name: &str) -> Result<Option<TableDef>> {
+        catasql_catalog::get_table(self.0, name)
+    }
+
+    fn relation_exists(&self, name: &str) -> Result<bool> {
+        Ok(catasql_catalog::get_table(self.0, name)?.is_some()
+            || catasql_catalog::index_owner(self.0, name)?.is_some())
+    }
+}
 
 /// Per-statement inputs from the session.
 pub(crate) struct Context<'a> {
@@ -17,9 +39,23 @@ pub(crate) struct Context<'a> {
     pub(crate) params: &'a [Value],
 }
 
-impl<E: KvEngine> CatalogReader for TxnCatalog<'_, E> {
-    fn table(&self, name: &str) -> Result<Option<TableDef>> {
-        catasql_catalog::get_table(self.0, name)
+impl EvalContext for Context<'_> {
+    fn user(&self) -> &str {
+        self.user
+    }
+    fn database(&self) -> &str {
+        self.database
+    }
+}
+
+fn count_tag(verb: &str, n: u64) -> Output {
+    Output::Command {
+        tag: if verb == "INSERT" {
+            format!("INSERT 0 {n}")
+        } else {
+            format!("{verb} {n}")
+        },
+        rows: n,
     }
 }
 
@@ -31,82 +67,347 @@ pub(crate) fn run<E: KvEngine>(
     let plan = catasql_planner::plan_with_params(stmt, &TxnCatalog(txn), ctx.types, ctx.params)?;
     match plan {
         Plan::CreateTable {
-            name,
-            columns,
-            primary_key,
+            spec,
             if_not_exists,
         } => {
-            if !(if_not_exists && catasql_catalog::get_table(txn, &name)?.is_some()) {
-                catasql_catalog::create_table(txn, &name, columns, primary_key)?;
+            if !(if_not_exists && TxnCatalog(txn).relation_exists(&spec.name)?) {
+                catasql_catalog::create_table(txn, spec)?;
             }
             Ok(Output::command("CREATE TABLE"))
         }
-        Plan::Insert { table, rows } => {
-            let count = rows.len() as u64;
-            for row in rows {
-                let key = table.row_key_of(&row)?;
-                if txn.get(Keyspace::Rows, &key)?.is_some() {
-                    return Err(Error::new(
-                        SqlState::UNIQUE_VIOLATION,
-                        format!(
-                            "duplicate key value violates unique constraint \"{}\"",
-                            table.pk_constraint()
-                        ),
-                    ));
-                }
-                txn.put(Keyspace::Rows, key, TableDef::encode_row(&row)?);
-            }
-            Ok(Output::Command {
-                tag: format!("INSERT 0 {count}"),
-                rows: count,
-            })
-        }
-        Plan::Select(plan) => select(txn, &plan),
-        Plan::Values { columns, row } => Ok(Output::Rows {
+        Plan::CreateIndex {
+            table,
+            name,
             columns,
-            rows: vec![
-                row.into_iter()
-                    .map(|s| match s {
-                        Scalar::Const(v) => v,
-                        Scalar::Version => Value::Text(format!(
-                            "PostgreSQL {} on CataSQL",
-                            crate::settings::server_version()
-                        )),
-                        Scalar::CurrentDatabase => Value::Text(ctx.database.to_owned()),
-                        Scalar::CurrentSchema => Value::Text("public".to_owned()),
-                        Scalar::CurrentUser => Value::Text(ctx.user.to_owned()),
-                    })
-                    .collect(),
-            ],
-        }),
+            unique,
+            if_not_exists,
+        } => {
+            if !(if_not_exists && TxnCatalog(txn).relation_exists(&name)?) {
+                create_index(txn, &table, &name, columns, unique)?;
+            }
+            Ok(Output::command("CREATE INDEX"))
+        }
+        Plan::DropTable { names, if_exists } => {
+            for name in names {
+                drop_table(txn, &name, if_exists)?;
+            }
+            Ok(Output::command("DROP TABLE"))
+        }
+        Plan::DropIndex { names, if_exists } => {
+            for name in names {
+                drop_index(txn, &name, if_exists)?;
+            }
+            Ok(Output::command("DROP INDEX"))
+        }
+        Plan::Insert {
+            table,
+            rows,
+            checks,
+        } => {
+            catasql_catalog::depend_on_table(txn, &table.name);
+            let count = rows.len() as u64;
+            for exprs in rows {
+                let row = exprs
+                    .iter()
+                    .map(|e| e.eval(&[], ctx))
+                    .collect::<Result<Vec<_>>>()?;
+                validate(&table, &row, &checks, ctx)?;
+                insert_row(txn, &table, &row)?;
+            }
+            Ok(count_tag("INSERT", count))
+        }
+        Plan::Update {
+            scan,
+            assignments,
+            checks,
+        } => {
+            catasql_catalog::depend_on_table(txn, &scan.table.name);
+            // Collect first: rows written by this statement are not revisited.
+            let matched = fetch(txn, &scan, ctx)?;
+            let count = matched.len() as u64;
+            let table = &scan.table;
+            for (key, old) in matched {
+                let mut new = old.clone();
+                for (pos, e) in &assignments {
+                    new[*pos] = e.eval(&old, ctx)?;
+                }
+                validate(table, &new, &checks, ctx)?;
+                update_row(txn, table, &key, &old, &new)?;
+            }
+            Ok(count_tag("UPDATE", count))
+        }
+        Plan::Delete { scan } => {
+            catasql_catalog::depend_on_table(txn, &scan.table.name);
+            let matched = fetch(txn, &scan, ctx)?;
+            let count = matched.len() as u64;
+            for (key, row) in matched {
+                delete_row(txn, &scan.table, &key, &row)?;
+            }
+            Ok(count_tag("DELETE", count))
+        }
+        Plan::Select(plan) => select(txn, &plan, ctx),
     }
 }
 
-fn select<E: KvEngine>(txn: &Transaction<E>, plan: &SelectPlan) -> Result<Output> {
-    let table = &plan.table;
-    let fetched: Vec<Vec<Value>> = match &plan.access {
+// ---------------------------------------------------------------- reads
+
+/// Rows of `scan`, with their keys, that satisfy its filter.
+fn fetch<E: KvEngine>(
+    txn: &Transaction<E>,
+    scan: &Scan,
+    ctx: &dyn EvalContext,
+) -> Result<Vec<(Vec<u8>, Vec<Value>)>> {
+    let table = &scan.table;
+    let candidates: Vec<(Vec<u8>, Vec<u8>)> = match &scan.access {
         Access::Empty => Vec::new(),
-        Access::Get(pk) => match txn.get(Keyspace::Rows, &table.row_key(pk)?)? {
-            Some(raw) => vec![table.decode_row(&raw)?],
-            None => Vec::new(),
-        },
-        Access::Scan => txn
-            .scan_prefix(Keyspace::Rows, &table.row_prefix())?
-            .into_iter()
-            .map(|(_, raw)| table.decode_row(&raw))
-            .collect::<Result<_>>()?,
+        Access::Get(pk) => {
+            let key = table.row_key(pk)?;
+            txn.get(Keyspace::Rows, &key)?
+                .map(|raw| (key, raw))
+                .into_iter()
+                .collect()
+        }
+        Access::Index { index, values } => {
+            let entries = txn.scan_prefix(Keyspace::Index, &index.lookup_prefix(values)?)?;
+            let mut rows = Vec::with_capacity(entries.len());
+            for (_, row_key) in entries {
+                let raw = txn.get(Keyspace::Rows, &row_key)?.ok_or_else(|| {
+                    Error::corrupted(format!("index {} points to a missing row", index.name))
+                })?;
+                rows.push((row_key, raw));
+            }
+            rows
+        }
+        Access::Scan => txn.scan_prefix(Keyspace::Rows, &table.row_prefix())?,
     };
-    let rows = fetched
-        .into_iter()
-        .filter(|row| plan.filter.iter().all(|(i, v)| &row[*i] == v))
-        .map(|row| plan.output.iter().map(|c| row[c.index].clone()).collect())
-        .collect();
-    Ok(Output::Rows {
-        columns: plan
-            .output
-            .iter()
-            .map(|c| (c.name.clone(), c.data_type))
+    let mut out = Vec::with_capacity(candidates.len());
+    for (key, raw) in candidates {
+        let row = table.decode_row(&raw)?;
+        let keep = match &scan.filter {
+            None => true,
+            Some(f) => f.holds(&row, ctx)?,
+        };
+        if keep {
+            out.push((key, row));
+        }
+    }
+    Ok(out)
+}
+
+fn select<E: KvEngine>(
+    txn: &Transaction<E>,
+    plan: &SelectPlan,
+    ctx: &dyn EvalContext,
+) -> Result<Output> {
+    let source_rows: Vec<Vec<Value>> = match &plan.source {
+        Source::Table(scan) => fetch(txn, scan, ctx)?
+            .into_iter()
+            .map(|(_, row)| row)
             .collect(),
+        Source::One { filter } => match filter {
+            Some(f) if !f.holds(&[], ctx)? => Vec::new(),
+            _ => vec![Vec::new()],
+        },
+    };
+    let rows = source_rows
+        .iter()
+        .map(|row| {
+            plan.output
+                .iter()
+                .map(|(_, e)| e.eval(row, ctx))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<_>>()?;
+    Ok(Output::Rows {
+        columns: plan.columns(),
         rows,
     })
+}
+
+// ---------------------------------------------------------------- writes
+
+fn validate(
+    table: &TableDef,
+    row: &[Value],
+    checks: &[BoundCheck],
+    ctx: &dyn EvalContext,
+) -> Result<()> {
+    for (col, value) in table.columns.iter().zip(row) {
+        if value.is_null() && !col.nullable {
+            return Err(Error::new(
+                SqlState::NOT_NULL_VIOLATION,
+                format!(
+                    "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
+                    col.name, table.name
+                ),
+            ));
+        }
+    }
+    for check in checks {
+        if check.expr.eval(row, ctx)? == Value::Bool(false) {
+            return Err(Error::new(
+                SqlState::CHECK_VIOLATION,
+                format!(
+                    "new row for relation \"{}\" violates check constraint \"{}\"",
+                    table.name, check.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn duplicate(constraint: &str) -> Error {
+    Error::new(
+        SqlState::UNIQUE_VIOLATION,
+        format!("duplicate key value violates unique constraint \"{constraint}\""),
+    )
+}
+
+fn add_index_entry<E: KvEngine>(
+    txn: &mut Transaction<E>,
+    index: &IndexDef,
+    row: &[Value],
+    row_key: &[u8],
+) -> Result<()> {
+    let (entry, enforced) = index.entry(row, row_key)?;
+    if enforced && txn.get(Keyspace::Index, &entry)?.is_some() {
+        return Err(duplicate(&index.name));
+    }
+    txn.put(Keyspace::Index, entry, row_key.to_vec());
+    Ok(())
+}
+
+fn insert_row<E: KvEngine>(
+    txn: &mut Transaction<E>,
+    table: &TableDef,
+    row: &[Value],
+) -> Result<()> {
+    let key = table.row_key_of(row)?;
+    if txn.get(Keyspace::Rows, &key)?.is_some() {
+        return Err(duplicate(&table.pk_constraint()));
+    }
+    txn.put(Keyspace::Rows, key.clone(), TableDef::encode_row(row)?);
+    for index in &table.indexes {
+        add_index_entry(txn, index, row, &key)?;
+    }
+    Ok(())
+}
+
+fn update_row<E: KvEngine>(
+    txn: &mut Transaction<E>,
+    table: &TableDef,
+    old_key: &[u8],
+    old: &[Value],
+    new: &[Value],
+) -> Result<()> {
+    let new_key = table.row_key_of(new)?;
+    if new_key != old_key {
+        txn.delete(Keyspace::Rows, old_key.to_vec());
+        if txn.get(Keyspace::Rows, &new_key)?.is_some() {
+            return Err(duplicate(&table.pk_constraint()));
+        }
+    }
+    // Always write a new version, even if nothing changed: a concurrent
+    // update of the same row must conflict (first committer wins).
+    txn.put(Keyspace::Rows, new_key.clone(), TableDef::encode_row(new)?);
+    for index in &table.indexes {
+        let (old_entry, _) = index.entry(old, old_key)?;
+        let (new_entry, _) = index.entry(new, &new_key)?;
+        if old_entry == new_entry && old_key == new_key {
+            continue;
+        }
+        txn.delete(Keyspace::Index, old_entry);
+        add_index_entry(txn, index, new, &new_key)?;
+    }
+    Ok(())
+}
+
+fn delete_row<E: KvEngine>(
+    txn: &mut Transaction<E>,
+    table: &TableDef,
+    key: &[u8],
+    row: &[Value],
+) -> Result<()> {
+    txn.delete(Keyspace::Rows, key.to_vec());
+    for index in &table.indexes {
+        let (entry, _) = index.entry(row, key)?;
+        txn.delete(Keyspace::Index, entry);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- DDL
+
+fn create_index<E: KvEngine>(
+    txn: &mut Transaction<E>,
+    table: &str,
+    name: &str,
+    columns: Vec<usize>,
+    unique: bool,
+) -> Result<()> {
+    let (def, index) = catasql_catalog::create_index(txn, table, name, columns, unique)?;
+    // The backfill reads this snapshot: a row committed concurrently would
+    // be missed, so such a commit makes this one fail instead.
+    txn.validate_prefix(Keyspace::Rows, &def.row_prefix());
+    for (row_key, raw) in txn.scan_prefix(Keyspace::Rows, &def.row_prefix())? {
+        let row = def.decode_row(&raw)?;
+        add_index_entry(txn, &index, &row, &row_key).map_err(|e| {
+            if e.state == SqlState::UNIQUE_VIOLATION {
+                Error::new(
+                    SqlState::UNIQUE_VIOLATION,
+                    format!("could not create unique index \"{name}\""),
+                )
+            } else {
+                e
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn delete_prefix<E: KvEngine>(txn: &mut Transaction<E>, ks: Keyspace, prefix: &[u8]) -> Result<()> {
+    txn.validate_prefix(ks, prefix);
+    for (key, _) in txn.scan_prefix(ks, prefix)? {
+        txn.delete(ks, key);
+    }
+    Ok(())
+}
+
+fn wrong_object(name: &str, kind: &str) -> Error {
+    Error::new(SqlState::new(b"42809"), format!("\"{name}\" is not {kind}"))
+}
+
+fn drop_table<E: KvEngine>(txn: &mut Transaction<E>, name: &str, if_exists: bool) -> Result<()> {
+    match catasql_catalog::drop_table(txn, name)? {
+        Some(def) => {
+            delete_prefix(txn, Keyspace::Rows, &def.row_prefix())?;
+            for index in &def.indexes {
+                delete_prefix(txn, Keyspace::Index, &index.prefix())?;
+            }
+            Ok(())
+        }
+        None if catasql_catalog::index_owner(txn, name)?.is_some() => {
+            Err(wrong_object(name, "a table"))
+        }
+        None if if_exists => Ok(()),
+        None => Err(Error::new(
+            SqlState::UNDEFINED_TABLE,
+            format!("table \"{name}\" does not exist"),
+        )),
+    }
+}
+
+fn drop_index<E: KvEngine>(txn: &mut Transaction<E>, name: &str, if_exists: bool) -> Result<()> {
+    match catasql_catalog::drop_index(txn, name)? {
+        Some((_, index)) => delete_prefix(txn, Keyspace::Index, &index.prefix()),
+        None if catasql_catalog::get_table(txn, name)?.is_some() => {
+            Err(wrong_object(name, "an index"))
+        }
+        None if if_exists => Ok(()),
+        None => Err(Error::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("index \"{name}\" does not exist"),
+        )),
+    }
 }

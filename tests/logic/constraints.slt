@@ -1,0 +1,153 @@
+# PRIMARY KEY, UNIQUE, NOT NULL, CHECK and DEFAULT (v0.1 step 5).
+
+statement ok
+CREATE TABLE products (
+    id BIGINT PRIMARY KEY,
+    sku VARCHAR(20) UNIQUE NOT NULL,
+    name TEXT,
+    price BIGINT NOT NULL DEFAULT 0 CHECK (price >= 0),
+    cost BIGINT,
+    active BOOLEAN DEFAULT true,
+    CONSTRAINT margin CHECK (cost IS NULL OR cost <= price),
+    UNIQUE (name, active)
+)
+
+# DEFAULT fills omitted columns and the DEFAULT keyword.
+statement ok
+INSERT INTO products (id, sku) VALUES (1, 'SKU-1')
+
+statement ok
+INSERT INTO products VALUES (2, 'SKU-2', 'pen', DEFAULT, NULL, DEFAULT)
+
+query ITTIIT rowsort
+SELECT * FROM products
+----
+1 SKU-1 NULL 0 NULL t
+2 SKU-2 pen 0 NULL t
+
+# UNIQUE: duplicates fail with 23505 and the constraint name.
+statement error (23505)
+INSERT INTO products (id, sku) VALUES (3, 'SKU-1')
+
+statement error duplicate key value violates unique constraint "products_sku_key"
+INSERT INTO products (id, sku) VALUES (3, 'SKU-1')
+
+statement error duplicate key value violates unique constraint "products_pkey"
+INSERT INTO products (id, sku) VALUES (1, 'SKU-3')
+
+# Multi-column UNIQUE; NULLs never conflict (NULLS DISTINCT).
+statement error duplicate key value violates unique constraint "products_name_active_key"
+INSERT INTO products (id, sku, name) VALUES (3, 'SKU-3', 'pen')
+
+statement ok
+INSERT INTO products (id, sku, name, active) VALUES (3, 'SKU-3', 'pen', false)
+
+statement ok
+INSERT INTO products (id, sku, name, active) VALUES (4, 'SKU-4', NULL, true), (5, 'SKU-5', NULL, true)
+
+# CHECK: a false result fails with 23514; NULL passes.
+statement error new row for relation "products" violates check constraint "products_price_check"
+INSERT INTO products (id, sku, price) VALUES (6, 'SKU-6', -1)
+
+statement error (23514)
+INSERT INTO products (id, sku, price, cost) VALUES (6, 'SKU-6', 5, 9)
+
+statement error new row for relation "products" violates check constraint "margin"
+UPDATE products SET cost = 100 WHERE id = 1
+
+statement ok
+UPDATE products SET price = 100, cost = 60 WHERE id = 1
+
+statement error (23502)
+UPDATE products SET price = NULL WHERE id = 1
+
+# UPDATE moves unique entries: the old value is free again.
+statement count 1
+UPDATE products SET sku = 'SKU-1b' WHERE id = 1
+
+statement ok
+INSERT INTO products (id, sku) VALUES (7, 'SKU-1')
+
+statement error (23505)
+UPDATE products SET sku = 'SKU-2' WHERE id = 1
+
+# Updating a row to its own values is not a conflict with itself.
+statement count 1
+UPDATE products SET sku = sku, name = name WHERE id = 2
+
+# cost is 60, so going back to the default price breaks "margin"…
+statement error violates check constraint "margin"
+UPDATE products SET price = DEFAULT WHERE id = 1
+
+statement count 1
+UPDATE products SET price = DEFAULT, cost = NULL WHERE id = 1
+
+statement error (23514)
+UPDATE products SET price = DEFAULT, cost = 5 WHERE id = 1
+
+query TIT rowsort
+SELECT sku, price, name FROM products
+----
+SKU-1 0 NULL
+SKU-1b 0 NULL
+SKU-2 0 pen
+SKU-3 0 pen
+SKU-4 0 NULL
+SKU-5 0 NULL
+
+# Deleting frees unique values.
+statement count 1
+DELETE FROM products WHERE sku = 'SKU-2'
+
+statement ok
+INSERT INTO products (id, sku, name) VALUES (8, 'SKU-2', 'pen')
+
+# INSERT … DEFAULT VALUES uses every default (here the PK is missing).
+statement ok
+CREATE TABLE counters (id INT PRIMARY KEY DEFAULT 1, n INT DEFAULT 10 + 5, label TEXT DEFAULT 'x' || 'y')
+
+statement ok
+INSERT INTO counters DEFAULT VALUES
+
+statement error (23505)
+INSERT INTO counters DEFAULT VALUES
+
+query IIT
+SELECT * FROM counters
+----
+1 15 xy
+
+# Definition errors are reported at CREATE TABLE.
+statement error (42703)
+CREATE TABLE bad1 (a INT PRIMARY KEY, CHECK (b > 0))
+
+statement error (42804)
+CREATE TABLE bad2 (a INT PRIMARY KEY CHECK (a + 1))
+
+statement error (42804)
+CREATE TABLE bad3 (a INT PRIMARY KEY, b BOOLEAN DEFAULT 1)
+
+statement error (0A000)
+CREATE TABLE bad4 (a INT PRIMARY KEY, b INT DEFAULT a)
+
+statement error (42710)
+CREATE TABLE bad5 (a INT PRIMARY KEY, CONSTRAINT c CHECK (a > 0), CONSTRAINT c CHECK (a < 9))
+
+statement error (42701)
+CREATE TABLE bad6 (a INT PRIMARY KEY, UNIQUE (a, a))
+
+statement error (0A000)
+CREATE TABLE bad7 (a INT PRIMARY KEY, f DOUBLE PRECISION UNIQUE)
+
+statement error (0A000)
+CREATE TABLE bad8 (a INT PRIMARY KEY REFERENCES products (id))
+
+# Generated names avoid each other: t_a_check, t_a_check1.
+statement ok
+CREATE TABLE twochecks (a INT PRIMARY KEY CHECK (a > 0), CHECK (a < 10))
+
+statement error violates check constraint "twochecks_a_check1"
+INSERT INTO twochecks VALUES (10)
+
+statement error violates check constraint "twochecks_a_check"
+INSERT INTO twochecks VALUES (0)

@@ -184,3 +184,65 @@ fn recovery_resumes_timestamps_and_data_on_fjall() {
     t.put(ROWS, key("b"), vec![]);
     assert!(t.commit().unwrap() > last);
 }
+
+#[test]
+fn validated_key_changed_by_another_commit_is_a_conflict() {
+    let mgr = manager();
+    let meta = Keyspace::Meta;
+    let mut setup = mgr.begin();
+    setup.put(meta, key("table"), b"v1".to_vec());
+    setup.commit().unwrap();
+
+    // A writer depends on the table definition it read…
+    let mut dml = mgr.begin();
+    dml.validate_key(meta, &key("table"));
+    dml.put(ROWS, key("row"), b"r".to_vec());
+    // …and an unrelated validated key that nobody touches.
+    dml.validate_key(meta, &key("other"));
+
+    let mut ddl = mgr.begin();
+    ddl.put(meta, key("table"), b"v2".to_vec());
+    ddl.commit().unwrap();
+
+    let err = dml.commit().unwrap_err();
+    assert_eq!(err.state, SqlState::SERIALIZATION_FAILURE);
+    assert_eq!(mgr.begin().get(ROWS, &key("row")).unwrap(), None);
+
+    // Unchanged since the snapshot: commits.
+    let mut dml = mgr.begin();
+    dml.validate_key(meta, &key("table"));
+    dml.put(ROWS, key("row"), b"r".to_vec());
+    dml.commit().unwrap();
+}
+
+#[test]
+fn validated_prefix_sees_concurrent_commits_under_it() {
+    let mgr = manager();
+    let prefix = key("t");
+    let under = |s: &str| {
+        let mut k = prefix.clone();
+        k.extend_from_slice(s.as_bytes());
+        k
+    };
+    let mut ddl = mgr.begin();
+    ddl.validate_prefix(ROWS, &prefix);
+    ddl.put(Keyspace::Meta, key("index"), b"i".to_vec());
+
+    let mut other = mgr.begin();
+    other.put(ROWS, key("u-unrelated"), b"x".to_vec()); // outside the prefix
+    other.commit().unwrap();
+    let mut dml = mgr.begin();
+    dml.put(ROWS, under("1"), b"r".to_vec());
+    dml.commit().unwrap();
+
+    let err = ddl.commit().unwrap_err();
+    assert_eq!(err.state, SqlState::SERIALIZATION_FAILURE);
+
+    let mut ddl = mgr.begin();
+    ddl.validate_prefix(ROWS, &prefix);
+    ddl.put(Keyspace::Meta, key("index"), b"i".to_vec());
+    let mut outside = mgr.begin();
+    outside.put(ROWS, key("u-unrelated"), b"y".to_vec());
+    outside.commit().unwrap();
+    ddl.commit().unwrap();
+}

@@ -1,4 +1,5 @@
-//! SQL logic tests (L3): runs every `tests/logic/*.slt` file with
+//! SQL logic tests (L3) and isolation tests (L5): runs every `tests/logic/*.slt`
+//! and `tests/isolation/*.slt` file with
 //! sqllogictest, once on the in-memory engine and once on fjall.
 //!
 //! Each file gets a fresh database. `connection <name>` records open extra
@@ -64,20 +65,26 @@ fn format_value(v: &Value) -> String {
     }
 }
 
+/// Every `.slt` file in `tests/logic` (SQL behaviour) and `tests/isolation`
+/// (Hermitage-style anomaly matrix).
 fn slt_files() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../logic");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
-        .map(|entry| entry.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "slt"))
-        // Skip hidden files, e.g. macOS AppleDouble `._x.slt` metadata.
-        .filter(|p| {
-            !p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-        })
-        .collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files: Vec<PathBuf> = Vec::new();
+    for dir in ["logic", "isolation"].map(|d| root.join(d)) {
+        files.extend(
+            std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "slt"))
+                // Skip hidden files, e.g. macOS AppleDouble `._x.slt` metadata.
+                .filter(|p| {
+                    !p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                }),
+        );
+    }
     files.sort();
-    assert!(!files.is_empty(), "no .slt files in {}", dir.display());
+    assert!(!files.is_empty(), "no .slt files under {}", root.display());
     files
 }
 

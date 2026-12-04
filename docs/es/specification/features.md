@@ -14,6 +14,19 @@ Cada fila asocia un grupo de funcionalidades del [RFC 0001](/rfcs/0001-feature-s
 | 6 | Índices | `CREATE [UNIQUE] INDEX … [WHERE] [USING]` | storage, planner | v0.1 (GIN/BRIN/HNSW después) |
 | 7 | Vistas y materialización incremental | `CREATE MATERIALIZED VIEW … WITH (refresh='incremental')` | planner, events | v0.1 vistas, v0.7 incremental |
 
+**Hoy (v0.1 paso 5):**
+
+- **Tablas:** `CREATE TABLE` con `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK` y `DEFAULT`.
+- **Índices:** `CREATE [UNIQUE] INDEX` (B-tree; todavía sin `WHERE`, `DESC` ni claves con expresiones), `DROP TABLE` y `DROP INDEX`.
+- **Escrituras:** `INSERT … VALUES | DEFAULT VALUES`, `UPDATE … SET … WHERE`, `DELETE … WHERE`.
+- **Consultas:** `SELECT` de una sola tabla con expresiones escalares:
+  - aritmética y `||`;
+  - comparaciones, `AND`/`OR`/`NOT`;
+  - `IS [NOT] NULL`, `IN (…)`, `BETWEEN`;
+  - casts.
+
+Las foreign keys, `RETURNING`, `ON CONFLICT`, los joins, el ordenamiento y las agregaciones aún no están soportados (`0A000`).
+
 ## II. Transacciones y concurrencia
 
 | # | Funcionalidad | Sintaxis de entrada | Crate | Objetivo |

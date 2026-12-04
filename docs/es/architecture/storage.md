@@ -41,8 +41,8 @@ Todas las claves usan una **codificación de tuplas memcomparable**:
 | Tag | Keyspace | Clave | Valor |
 |---|---|---|---|
 | `t` | `rows` | `t ‖ table_id ‖ pk ‖ ~ts` | fila (header versionado + columnas) o tombstone |
-| `i` | `index` | `i ‖ index_id ‖ cols ‖ pk ‖ ~ts` | ∅ (no único) |
-| `u` | `index` | `u ‖ index_id ‖ cols ‖ ~ts` | pk (único) |
+| `i` | `index` | `i ‖ index_id ‖ cols ‖ pk ‖ ~ts` | clave de la fila (no único) |
+| `u` | `index` | `u ‖ index_id ‖ cols ‖ ~ts` | clave de la fila (único) |
 | `e` | `events` | `e ‖ topic_id ‖ partition:u32 ‖ offset:u64` | envoltorio del evento (`commit_ts`, clave, headers, payload) |
 | `o` | `offsets` | `o ‖ group_id ‖ topic_id ‖ partition ‖ ~ts` | offset confirmado + epoch del miembro |
 | `p` | `offsets` | `p ‖ group_id ‖ topic_id ‖ partition ‖ offset` | estado de mensajes pendientes/con NACK (attempts, next_delivery_at) |
@@ -52,6 +52,8 @@ Todas las claves usan una **codificación de tuplas memcomparable**:
 | `c` | `changes` | `c ‖ commit_ts ‖ seq` | registro de cambio (CDC, historial, causalidad) |
 | `a` | `audit` | `a ‖ commit_ts ‖ seq` | registro de auditoría |
 | `m` | `meta` | `m ‖ name ‖ …` | catálogo, `next_offset[t,p]`, `last_commit_ts`, `gc_watermark`, versiones de esquema |
+
+> Las columnas de un índice se codifican como un byte marcador (`0x01` valor, `0x02` NULL, así los NULL quedan al final como en PostgreSQL) más el valor. Como los NULL son distintos entre sí, una entrada de índice único que contiene un NULL usa el layout no único (con la clave de la fila al final), de modo que nunca choca con otra entrada. Cada entrada guarda la clave de la fila a la que apunta, así que una búsqueda es un prefix scan seguido de un get de la fila.
 
 > Los eventos son append-only, por lo que sus claves **no** llevan `~ts`. Su visibilidad proviene del `commit_ts` en el valor más el watermark `visible_ts` del secuenciador.
 

@@ -41,8 +41,8 @@ All keys use a **memcomparable tuple encoding**:
 | Tag | Keyspace | Key | Value |
 |---|---|---|---|
 | `t` | `rows` | `t ‖ table_id ‖ pk ‖ ~ts` | row (versioned header + columns) or tombstone |
-| `i` | `index` | `i ‖ index_id ‖ cols ‖ pk ‖ ~ts` | ∅ (non-unique) |
-| `u` | `index` | `u ‖ index_id ‖ cols ‖ ~ts` | pk (unique) |
+| `i` | `index` | `i ‖ index_id ‖ cols ‖ pk ‖ ~ts` | row key (non-unique) |
+| `u` | `index` | `u ‖ index_id ‖ cols ‖ ~ts` | row key (unique) |
 | `e` | `events` | `e ‖ topic_id ‖ partition:u32 ‖ offset:u64` | event envelope (`commit_ts`, key, headers, payload) |
 | `o` | `offsets` | `o ‖ group_id ‖ topic_id ‖ partition ‖ ~ts` | committed offset + member epoch |
 | `p` | `offsets` | `p ‖ group_id ‖ topic_id ‖ partition ‖ offset` | pending/NACKed message state (attempts, next_delivery_at) |
@@ -52,6 +52,8 @@ All keys use a **memcomparable tuple encoding**:
 | `c` | `changes` | `c ‖ commit_ts ‖ seq` | change record (CDC, history, causality) |
 | `a` | `audit` | `a ‖ commit_ts ‖ seq` | audit record |
 | `m` | `meta` | `m ‖ name ‖ …` | catalog, `next_offset[t,p]`, `last_commit_ts`, `gc_watermark`, schema versions |
+
+> Index columns are encoded as a marker byte (`0x01` value, `0x02` NULL, so NULLs sort last as in PostgreSQL) plus the value. Since NULLs are distinct, a unique-index entry that contains a NULL takes the non-unique layout (with the row key appended), so it never conflicts with another entry. Every entry stores the row key it points to, so a lookup is prefix scan → row get.
 
 > Events are append-only, so their keys do **not** carry `~ts`. Their visibility comes from `commit_ts` in the value plus the sequencer's `visible_ts` watermark.
 

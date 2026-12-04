@@ -1,14 +1,18 @@
-use catasql_catalog::{Column, DataType, TableDef, Value};
+use std::collections::{BTreeMap, HashSet};
+
+use catasql_catalog::{CheckConstraint, Column, DataType, IndexDef, TableDef, TableSpec, Value};
 use catasql_core::{Error, Result, SqlState};
 use catasql_parser::ast::{
-    self, BinaryOperator, CharacterLength, ColumnOption, CreateTable, Expr, GroupByExpr, Ident,
-    Insert, ObjectName, ObjectNamePart, Query, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, Statement, TableConstraint, TableFactor, TableObject,
+    self, AssignmentTarget, CharacterLength, ColumnOption, CreateIndex, CreateTable, Delete,
+    FromTable, GroupByExpr, Ident, IndexColumn, Insert, ObjectName, ObjectNamePart, ObjectType,
+    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableConstraint,
+    TableFactor, TableObject, TableWithJoins, Update,
 };
 
-use crate::literal::{Literal, cast_value, coerce, natural, unsupported};
+use crate::expr::{self, Binder, CmpOp, Columns, Expr, NoColumns, NoSession, output_name};
+use crate::literal::unsupported;
 use crate::params::Params;
-use crate::{Access, CatalogReader, OutputColumn, Plan, Scalar, SelectPlan};
+use crate::{Access, BoundCheck, CatalogReader, Plan, Scan, SelectPlan, Source};
 
 pub(crate) fn statement(
     stmt: &Statement,
@@ -17,44 +21,20 @@ pub(crate) fn statement(
 ) -> Result<Plan> {
     match stmt {
         Statement::CreateTable(ct) => create_table(ct),
+        Statement::CreateIndex(ci) => create_index(ci, catalog),
+        Statement::Drop {
+            object_type,
+            if_exists,
+            names,
+            temporary: false,
+            purge: false,
+            ..
+        } => drop(*object_type, *if_exists, names),
         Statement::Insert(ins) => insert(ins, catalog, params),
+        Statement::Update(up) => update(up, catalog, params),
+        Statement::Delete(del) => delete(del, catalog, params),
         Statement::Query(q) => select(q, catalog, params),
         other => Err(unsupported(&format!("statement `{}`", first_words(other)))),
-    }
-}
-
-/// The value of `expr` in a context that expects `target`: a literal, a
-/// parameter, or a cast of either.
-fn value(expr: &Expr, target: DataType, column: &str, params: &mut Params<'_>) -> Result<Value> {
-    match expr {
-        Expr::Value(v) => match &v.value {
-            ast::Value::Placeholder(p) => params.resolve(Params::index(p)?, target, column),
-            _ => coerce(&Literal::from_expr(expr)?, target, column),
-        },
-        Expr::Nested(inner) => value(inner, target, column, params),
-        Expr::Cast {
-            expr: inner,
-            data_type: dt,
-            ..
-        } => {
-            let cast_to = data_type(dt)?;
-            let v = value(inner, cast_to, column, params)?;
-            cast_value(&v, target, column)
-        }
-        _ => coerce(&Literal::from_expr(expr)?, target, column),
-    }
-}
-
-/// PostgreSQL's short type name, used as the column name of a cast.
-fn short_name(dt: DataType) -> &'static str {
-    match dt {
-        DataType::Bool => "bool",
-        DataType::Int2 => "int2",
-        DataType::Int4 => "int4",
-        DataType::Int8 => "int8",
-        DataType::Float8 => "float8",
-        DataType::Text => "text",
-        DataType::Varchar(_) => "varchar",
     }
 }
 
@@ -67,7 +47,7 @@ fn first_words(stmt: &Statement) -> String {
 }
 
 /// PostgreSQL folds unquoted identifiers to lower case.
-fn ident(i: &Ident) -> String {
+pub(crate) fn ident(i: &Ident) -> String {
     if i.quote_style.is_some() {
         i.value.clone()
     } else {
@@ -76,7 +56,7 @@ fn ident(i: &Ident) -> String {
 }
 
 /// `name` or `public.name`.
-fn table_name(name: &ObjectName) -> Result<String> {
+fn object_name(name: &ObjectName) -> Result<String> {
     let parts: Vec<&Ident> = name
         .0
         .iter()
@@ -105,9 +85,12 @@ fn lookup(catalog: &dyn CatalogReader, name: &str) -> Result<TableDef> {
     })
 }
 
-// ---------------------------------------------------------------- CREATE TABLE
+/// `DEFAULT` written as a value (`VALUES (1, DEFAULT)`, `SET c = DEFAULT`).
+fn is_default_keyword(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"))
+}
 
-fn data_type(dt: &ast::DataType) -> Result<DataType> {
+pub(crate) fn data_type(dt: &ast::DataType) -> Result<DataType> {
     use ast::DataType as A;
     Ok(match dt {
         A::Bool | A::Boolean => DataType::Bool,
@@ -142,6 +125,198 @@ fn data_type(dt: &ast::DataType) -> Result<DataType> {
     })
 }
 
+// ---------------------------------------------------------------- scopes
+
+/// The columns of one table, referred to by bare name or `qualifier.name`.
+struct Scope<'a> {
+    columns: &'a [Column],
+    qualifier: &'a str,
+}
+
+impl Scope<'_> {
+    fn position(&self, name: &str) -> Result<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.name == name)
+            .ok_or_else(|| {
+                Error::new(
+                    SqlState::UNDEFINED_COLUMN,
+                    format!("column \"{name}\" does not exist"),
+                )
+            })
+    }
+}
+
+impl Columns for Scope<'_> {
+    fn column(&self, expr: &ast::Expr) -> Result<Option<(usize, DataType)>> {
+        let name = match expr {
+            ast::Expr::Identifier(c) => ident(c),
+            ast::Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [q, c] => {
+                    let q = ident(q);
+                    if q != self.qualifier {
+                        return Err(Error::new(
+                            SqlState::UNDEFINED_TABLE,
+                            format!("missing FROM-clause entry for table \"{q}\""),
+                        ));
+                    }
+                    ident(c)
+                }
+                _ => return Err(unsupported(&format!("column reference {expr}"))),
+            },
+            _ => return Ok(None),
+        };
+        let i = self.position(&name)?;
+        Ok(Some((i, self.columns[i].data_type)))
+    }
+}
+
+fn no_params_used(params: &Params<'_>, what: &str) -> Result<()> {
+    if params.used() {
+        return Err(Error::new(
+            SqlState::new(b"42P02"),
+            format!("there is no parameter in {what}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Binds the `DEFAULT` of `col`, as stored in the catalog.
+fn bind_default(col: &Column) -> Result<Option<Expr>> {
+    let Some(sql) = &col.default else {
+        return Ok(None);
+    };
+    let ast = catasql_parser::parse_expr(sql)?;
+    let mut params = Params::infer(&[]);
+    let e = Binder {
+        columns: &NoColumns,
+        params: &mut params,
+    }
+    .bind_assignment(&ast, col.data_type, &col.name)
+    .map_err(|e| {
+        if e.state == SqlState::UNDEFINED_COLUMN {
+            Error::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot use column reference in DEFAULT expression",
+            )
+        } else {
+            e
+        }
+    })?;
+    no_params_used(&params, "a DEFAULT expression")?;
+    Ok(Some(e))
+}
+
+/// The value a column gets when the statement gives none.
+fn default_or_null(col: &Column) -> Result<Expr> {
+    Ok(bind_default(col)?.unwrap_or(Expr::Const(Value::Null, col.data_type)))
+}
+
+fn bind_check(columns: &[Column], table: &str, sql: &str) -> Result<Expr> {
+    let ast = catasql_parser::parse_expr(sql)?;
+    let scope = Scope {
+        columns,
+        qualifier: table,
+    };
+    let mut params = Params::infer(&[]);
+    let e = Binder {
+        columns: &scope,
+        params: &mut params,
+    }
+    .bind_predicate(&ast, "CHECK constraint")?;
+    no_params_used(&params, "a CHECK constraint")?;
+    Ok(e)
+}
+
+fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>> {
+    table
+        .checks
+        .iter()
+        .map(|c| {
+            Ok(BoundCheck {
+                name: c.name.clone(),
+                expr: bind_check(&table.columns, &table.name, &c.expr)?,
+            })
+        })
+        .collect()
+}
+
+fn first_column(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Column(i, _) => Some(*i),
+        Expr::Const(..) | Expr::Session(_) => None,
+        Expr::Neg(x, _) | Expr::Not(x) => first_column(x),
+        Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => first_column(expr),
+        Expr::Arith { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::And(left, right)
+        | Expr::Or(left, right)
+        | Expr::Concat(left, right) => first_column(left).or_else(|| first_column(right)),
+        Expr::InList { expr, list, .. } => {
+            first_column(expr).or_else(|| list.iter().find_map(first_column))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- CREATE TABLE
+
+/// PostgreSQL-style generated names: `base`, then `base1`, `base2`, …
+fn fresh_name(base: String, taken: &mut HashSet<String>) -> String {
+    let mut name = base.clone();
+    let mut n = 1;
+    while taken.contains(&name) {
+        name = format!("{base}{n}");
+        n += 1;
+    }
+    taken.insert(name.clone());
+    name
+}
+
+fn key_columns(
+    columns: &[Column],
+    keys: &[IndexColumn],
+    what: &str,
+    table: &str,
+) -> Result<Vec<usize>> {
+    let scope = Scope {
+        columns,
+        qualifier: table,
+    };
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let ast::Expr::Identifier(id) = &key.column.expr else {
+            return Err(unsupported(&format!("expression in {what}")));
+        };
+        let ascending = matches!(key.column.options.sort, None | Some(ast::OrderBySort::Asc));
+        if !ascending || key.column.options.nulls_first.is_some() || key.operator_class.is_some() {
+            return Err(unsupported(&format!(
+                "DESC, NULLS FIRST/LAST or operator class in {what}"
+            )));
+        }
+        let col = ident(id);
+        let pos = scope.position(&col).map_err(|_| {
+            Error::new(
+                SqlState::UNDEFINED_COLUMN,
+                format!("column \"{col}\" named in key does not exist"),
+            )
+        })?;
+        if out.contains(&pos) {
+            return Err(Error::new(
+                SqlState::DUPLICATE_COLUMN,
+                format!("column \"{col}\" appears twice in {what}"),
+            ));
+        }
+        out.push(pos);
+    }
+    Ok(out)
+}
+
+struct PendingCheck {
+    name: Option<String>,
+    column: Option<usize>,
+    expr: ast::Expr,
+}
+
 fn create_table(ct: &CreateTable) -> Result<Plan> {
     if ct.query.is_some() || ct.like.is_some() || ct.clone.is_some() {
         return Err(unsupported("CREATE TABLE … AS / LIKE / CLONE"));
@@ -151,7 +326,7 @@ fn create_table(ct: &CreateTable) -> Result<Plan> {
             "CREATE OR REPLACE / TEMPORARY / EXTERNAL TABLE",
         ));
     }
-    let name = table_name(&ct.name)?;
+    let name = object_name(&ct.name)?;
     let multiple_pk = || {
         Error::new(
             SqlState::INVALID_TABLE_DEFINITION,
@@ -161,9 +336,12 @@ fn create_table(ct: &CreateTable) -> Result<Plan> {
 
     let mut columns = Vec::with_capacity(ct.columns.len());
     let mut primary_key: Vec<usize> = Vec::new();
+    let mut uniques: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+    let mut checks: Vec<PendingCheck> = Vec::new();
     for (i, def) in ct.columns.iter().enumerate() {
         let mut col = Column::new(ident(&def.name), data_type(&def.data_type)?, true);
         for opt in &def.options {
+            let constraint_name = opt.name.as_ref().map(ident);
             match &opt.option {
                 ColumnOption::Null => col.nullable = true,
                 ColumnOption::NotNull => col.nullable = false,
@@ -173,6 +351,20 @@ fn create_table(ct: &CreateTable) -> Result<Plan> {
                     }
                     primary_key.push(i);
                 }
+                ColumnOption::Unique(u) => {
+                    if u.characteristics.is_some()
+                        || u.nulls_distinct != ast::NullsDistinctOption::None
+                    {
+                        return Err(unsupported("DEFERRABLE / NULLS NOT DISTINCT"));
+                    }
+                    uniques.push((constraint_name, vec![i]));
+                }
+                ColumnOption::Default(e) => col.default = Some(e.to_string()),
+                ColumnOption::Check(c) => checks.push(PendingCheck {
+                    name: constraint_name.or_else(|| c.name.as_ref().map(ident)),
+                    column: Some(i),
+                    expr: c.expr.as_ref().clone(),
+                }),
                 other => return Err(unsupported(&format!("column option `{other}`"))),
             }
         }
@@ -185,36 +377,144 @@ fn create_table(ct: &CreateTable) -> Result<Plan> {
                 if !primary_key.is_empty() {
                     return Err(multiple_pk());
                 }
-                for key_col in &pk.columns {
-                    let Expr::Identifier(id) = &key_col.column.expr else {
-                        return Err(unsupported("expression in PRIMARY KEY"));
-                    };
-                    let col = ident(id);
-                    let pos = columns.iter().position(|c| c.name == col).ok_or_else(|| {
-                        Error::new(
-                            SqlState::UNDEFINED_COLUMN,
-                            format!("column \"{col}\" named in key does not exist"),
-                        )
-                    })?;
-                    if primary_key.contains(&pos) {
-                        return Err(Error::new(
-                            SqlState::DUPLICATE_COLUMN,
-                            format!("column \"{col}\" appears twice in primary key constraint"),
-                        ));
-                    }
-                    primary_key.push(pos);
-                }
+                primary_key = key_columns(&columns, &pk.columns, "primary key constraint", &name)?;
             }
+            TableConstraint::Unique(u) => {
+                if u.characteristics.is_some() || u.nulls_distinct != ast::NullsDistinctOption::None
+                {
+                    return Err(unsupported("DEFERRABLE / NULLS NOT DISTINCT"));
+                }
+                let cols = key_columns(&columns, &u.columns, "unique constraint", &name)?;
+                uniques.push((u.name.as_ref().map(ident), cols));
+            }
+            TableConstraint::Check(c) => checks.push(PendingCheck {
+                name: c.name.as_ref().map(ident),
+                column: None,
+                expr: c.expr.as_ref().clone(),
+            }),
             other => return Err(unsupported(&format!("table constraint `{other}`"))),
         }
     }
 
+    // Validate defaults and checks against the new columns now, so a bad
+    // definition fails at CREATE TABLE rather than at the first INSERT.
+    for col in &columns {
+        bind_default(col)?;
+    }
+    let mut taken: HashSet<String> = HashSet::from([name.clone(), format!("{name}_pkey")]);
+    for (n, _) in &uniques {
+        if let Some(n) = n
+            && !taken.insert(n.clone())
+        {
+            return Err(Error::new(
+                SqlState::DUPLICATE_TABLE,
+                format!("relation \"{n}\" already exists"),
+            ));
+        }
+    }
+    let mut check_defs = Vec::with_capacity(checks.len());
+    for c in checks {
+        let sql = c.expr.to_string();
+        let bound = bind_check(&columns, &name, &sql)?;
+        let cname = match c.name {
+            Some(n) => {
+                if !taken.insert(n.clone()) {
+                    return Err(Error::new(
+                        SqlState::DUPLICATE_OBJECT,
+                        format!("constraint \"{n}\" for relation \"{name}\" already exists"),
+                    ));
+                }
+                n
+            }
+            None => {
+                let base = match c.column.or_else(|| first_column(&bound)) {
+                    Some(i) => format!("{name}_{}_check", columns[i].name),
+                    None => format!("{name}_check"),
+                };
+                fresh_name(base, &mut taken)
+            }
+        };
+        check_defs.push(CheckConstraint {
+            name: cname,
+            expr: sql,
+        });
+    }
+    let uniques = uniques
+        .into_iter()
+        .map(|(n, cols)| {
+            let n = n.unwrap_or_else(|| {
+                let joined: Vec<&str> = cols.iter().map(|&i| columns[i].name.as_str()).collect();
+                fresh_name(format!("{name}_{}_key", joined.join("_")), &mut taken)
+            });
+            (n, cols)
+        })
+        .collect();
+
     Ok(Plan::CreateTable {
-        name,
-        columns,
-        primary_key,
+        spec: TableSpec {
+            name,
+            columns,
+            primary_key,
+            uniques,
+            checks: check_defs,
+        },
         if_not_exists: ct.if_not_exists,
     })
+}
+
+// ---------------------------------------------------------------- INDEX / DROP
+
+fn create_index(ci: &CreateIndex, catalog: &dyn CatalogReader) -> Result<Plan> {
+    if ci.concurrently
+        || !ci.include.is_empty()
+        || ci.predicate.is_some()
+        || ci.nulls_distinct.is_some()
+        || !ci.with.is_empty()
+    {
+        return Err(unsupported(
+            "CONCURRENTLY / INCLUDE / WHERE / NULLS NOT DISTINCT / WITH in CREATE INDEX",
+        ));
+    }
+    if let Some(using) = &ci.using
+        && !using.to_string().eq_ignore_ascii_case("btree")
+    {
+        return Err(unsupported(&format!("index method {using}")));
+    }
+    let table = lookup(catalog, &object_name(&ci.table_name)?)?;
+    let columns = key_columns(&table.columns, &ci.columns, "index", &table.name)?;
+    let name = match &ci.name {
+        Some(n) => object_name(n)?,
+        None => {
+            let joined: Vec<&str> = columns
+                .iter()
+                .map(|&i| table.columns[i].name.as_str())
+                .collect();
+            let base = format!("{}_{}_idx", table.name, joined.join("_"));
+            let mut name = base.clone();
+            let mut n = 1;
+            while catalog.relation_exists(&name)? {
+                name = format!("{base}{n}");
+                n += 1;
+            }
+            name
+        }
+    };
+    Ok(Plan::CreateIndex {
+        table: table.name,
+        name,
+        columns,
+        unique: ci.unique,
+        if_not_exists: ci.if_not_exists,
+    })
+}
+
+fn drop(object_type: ObjectType, if_exists: bool, names: &[ObjectName]) -> Result<Plan> {
+    let names = names.iter().map(object_name).collect::<Result<Vec<_>>>()?;
+    match object_type {
+        ObjectType::Table => Ok(Plan::DropTable { names, if_exists }),
+        ObjectType::Index => Ok(Plan::DropIndex { names, if_exists }),
+        other => Err(unsupported(&format!("DROP {other}"))),
+    }
 }
 
 // ---------------------------------------------------------------- INSERT
@@ -226,7 +526,7 @@ fn insert(ins: &Insert, catalog: &dyn CatalogReader, params: &mut Params<'_>) ->
     let TableObject::TableName(name) = &ins.table else {
         return Err(unsupported("INSERT INTO a table function"));
     };
-    let table = lookup(catalog, &table_name(name)?)?;
+    let table = lookup(catalog, &object_name(name)?)?;
 
     let targets: Vec<usize> = if ins.columns.is_empty() {
         (0..table.columns.len()).collect()
@@ -257,96 +557,181 @@ fn insert(ins: &Insert, catalog: &dyn CatalogReader, params: &mut Params<'_>) ->
         targets
     };
 
-    let Some(source) = &ins.source else {
-        return Err(unsupported("INSERT … DEFAULT VALUES"));
-    };
-    let SetExpr::Values(values) = source.body.as_ref() else {
-        return Err(unsupported("INSERT … SELECT"));
-    };
-    if source.order_by.is_some() || source.limit_clause.is_some() || source.with.is_some() {
-        return Err(unsupported("ORDER BY / LIMIT / WITH in INSERT"));
-    }
-
-    let mut rows = Vec::with_capacity(values.rows.len());
-    for exprs in &values.rows {
-        let exprs = &exprs.content;
-        if exprs.len() > targets.len() {
-            return Err(Error::new(
-                SqlState::SYNTAX_ERROR,
-                "INSERT has more expressions than target columns",
-            ));
-        }
-        if exprs.len() < targets.len() {
-            return Err(Error::new(
-                SqlState::SYNTAX_ERROR,
-                "INSERT has more target columns than expressions",
-            ));
-        }
-        let mut row = vec![Value::Null; table.columns.len()];
-        for (expr, &pos) in exprs.iter().zip(&targets) {
-            let col = &table.columns[pos];
-            row[pos] = value(expr, col.data_type, &col.name, params)?;
-        }
-        for (col, value) in table.columns.iter().zip(&row) {
-            if value.is_null() && !col.nullable {
-                return Err(Error::new(
-                    SqlState::NOT_NULL_VIOLATION,
-                    format!(
-                        "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
-                        col.name, table.name
-                    ),
-                ));
+    let defaults: Vec<Expr> = table
+        .columns
+        .iter()
+        .map(default_or_null)
+        .collect::<Result<_>>()?;
+    let mut rows = Vec::new();
+    match &ins.source {
+        None => rows.push(defaults.clone()), // INSERT … DEFAULT VALUES
+        Some(source) => {
+            let SetExpr::Values(values) = source.body.as_ref() else {
+                return Err(unsupported("INSERT … SELECT"));
+            };
+            if source.order_by.is_some() || source.limit_clause.is_some() || source.with.is_some() {
+                return Err(unsupported("ORDER BY / LIMIT / WITH in INSERT"));
+            }
+            for exprs in &values.rows {
+                let exprs = &exprs.content;
+                if exprs.len() > targets.len() {
+                    return Err(Error::new(
+                        SqlState::SYNTAX_ERROR,
+                        "INSERT has more expressions than target columns",
+                    ));
+                }
+                if exprs.len() < targets.len() {
+                    return Err(Error::new(
+                        SqlState::SYNTAX_ERROR,
+                        "INSERT has more target columns than expressions",
+                    ));
+                }
+                let mut row = defaults.clone();
+                for (e, &pos) in exprs.iter().zip(&targets) {
+                    if is_default_keyword(e) {
+                        continue;
+                    }
+                    let col = &table.columns[pos];
+                    row[pos] = Binder {
+                        columns: &NoColumns,
+                        params,
+                    }
+                    .bind_assignment(e, col.data_type, &col.name)?;
+                }
+                rows.push(row);
             }
         }
-        rows.push(row);
     }
-    Ok(Plan::Insert { table, rows })
+    let checks = bind_checks(&table)?;
+    Ok(Plan::Insert {
+        table,
+        rows,
+        checks,
+    })
+}
+
+// ---------------------------------------------------------------- UPDATE / DELETE
+
+/// The single table a statement reads or writes, with its alias.
+fn target_table(from: &TableWithJoins, catalog: &dyn CatalogReader) -> Result<(TableDef, String)> {
+    if !from.joins.is_empty() {
+        return Err(unsupported("JOIN"));
+    }
+    let TableFactor::Table {
+        name, alias, args, ..
+    } = &from.relation
+    else {
+        return Err(unsupported("subqueries and table functions in FROM"));
+    };
+    if args.is_some() {
+        return Err(unsupported("table functions"));
+    }
+    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+        return Err(unsupported("column aliases"));
+    }
+    let table_name = object_name(name)?;
+    let table = lookup(catalog, &table_name)?;
+    let qualifier = alias.as_ref().map_or(table_name, |a| ident(&a.name));
+    Ok((table, qualifier))
+}
+
+fn bind_where(
+    table: &TableDef,
+    qualifier: &str,
+    selection: Option<&ast::Expr>,
+    params: &mut Params<'_>,
+) -> Result<Option<Expr>> {
+    let Some(selection) = selection else {
+        return Ok(None);
+    };
+    let scope = Scope {
+        columns: &table.columns,
+        qualifier,
+    };
+    Binder {
+        columns: &scope,
+        params,
+    }
+    .bind_predicate(selection, "WHERE")
+    .map(Some)
+}
+
+fn update(up: &Update, catalog: &dyn CatalogReader, params: &mut Params<'_>) -> Result<Plan> {
+    if up.from.is_some() || up.returning.is_some() || up.limit.is_some() || !up.order_by.is_empty()
+    {
+        return Err(unsupported("UPDATE … FROM / RETURNING / ORDER BY / LIMIT"));
+    }
+    let (table, qualifier) = target_table(&up.table, catalog)?;
+    let scope = Scope {
+        columns: &table.columns,
+        qualifier: &qualifier,
+    };
+    let mut assignments: Vec<(usize, Expr)> = Vec::with_capacity(up.assignments.len());
+    for a in &up.assignments {
+        let AssignmentTarget::ColumnName(target) = &a.target else {
+            return Err(unsupported("multiple-column assignment"));
+        };
+        let col_name = match target.0.as_slice() {
+            [ObjectNamePart::Identifier(i)] => ident(i),
+            _ => return Err(unsupported(&format!("assignment target {target}"))),
+        };
+        let pos = table.column_index(&col_name).ok_or_else(|| {
+            Error::new(
+                SqlState::UNDEFINED_COLUMN,
+                format!(
+                    "column \"{col_name}\" of relation \"{}\" does not exist",
+                    table.name
+                ),
+            )
+        })?;
+        if assignments.iter().any(|(p, _)| *p == pos) {
+            return Err(Error::new(
+                SqlState::SYNTAX_ERROR,
+                format!("multiple assignments to same column \"{col_name}\""),
+            ));
+        }
+        let col = &table.columns[pos];
+        let value = if is_default_keyword(&a.value) {
+            default_or_null(col)?
+        } else {
+            Binder {
+                columns: &scope,
+                params,
+            }
+            .bind_assignment(&a.value, col.data_type, &col.name)?
+        };
+        assignments.push((pos, value));
+    }
+    let filter = bind_where(&table, &qualifier, up.selection.as_ref(), params)?;
+    let checks = bind_checks(&table)?;
+    Ok(Plan::Update {
+        scan: scan(table, filter)?,
+        assignments,
+        checks,
+    })
+}
+
+fn delete(del: &Delete, catalog: &dyn CatalogReader, params: &mut Params<'_>) -> Result<Plan> {
+    if !del.tables.is_empty()
+        || del.using.is_some()
+        || del.returning.is_some()
+        || del.limit.is_some()
+        || !del.order_by.is_empty()
+    {
+        return Err(unsupported("DELETE … USING / RETURNING / ORDER BY / LIMIT"));
+    }
+    let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &del.from;
+    let [from] = from.as_slice() else {
+        return Err(unsupported("DELETE from several tables"));
+    };
+    let (table, qualifier) = target_table(from, catalog)?;
+    let filter = bind_where(&table, &qualifier, del.selection.as_ref(), params)?;
+    Ok(Plan::Delete {
+        scan: scan(table, filter)?,
+    })
 }
 
 // ---------------------------------------------------------------- SELECT
-
-/// Names the FROM item can be referred to by: its alias, or else its name.
-struct Scope<'a> {
-    table: &'a TableDef,
-    qualifier: String,
-}
-
-impl Scope<'_> {
-    fn column(&self, expr: &Expr) -> Result<Option<usize>> {
-        let (qualifier, name) = match expr {
-            Expr::Identifier(c) => (None, ident(c)),
-            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
-                [q, c] => (Some(ident(q)), ident(c)),
-                _ => return Err(unsupported(&format!("column reference {expr}"))),
-            },
-            Expr::Nested(inner) => return self.column(inner),
-            _ => return Ok(None),
-        };
-        if let Some(q) = qualifier
-            && q != self.qualifier
-        {
-            return Err(Error::new(
-                SqlState::UNDEFINED_TABLE,
-                format!("missing FROM-clause entry for table \"{q}\""),
-            ));
-        }
-        self.table.column_index(&name).map(Some).ok_or_else(|| {
-            Error::new(
-                SqlState::UNDEFINED_COLUMN,
-                format!("column \"{name}\" does not exist"),
-            )
-        })
-    }
-
-    fn output(&self, index: usize, name: Option<String>) -> OutputColumn {
-        let col = &self.table.columns[index];
-        OutputColumn {
-            name: name.unwrap_or_else(|| col.name.clone()),
-            index,
-            data_type: col.data_type,
-        }
-    }
-}
 
 fn select(q: &Query, catalog: &dyn CatalogReader, params: &mut Params<'_>) -> Result<Plan> {
     if q.with.is_some()
@@ -364,245 +749,336 @@ fn select(q: &Query, catalog: &dyn CatalogReader, params: &mut Params<'_>) -> Re
     if s.distinct.is_some() || s.having.is_some() || grouped || s.into.is_some() {
         return Err(unsupported("DISTINCT / GROUP BY / HAVING / INTO"));
     }
+
     if s.from.is_empty() {
-        if s.selection.is_some() {
-            return Err(unsupported("WHERE without FROM"));
+        let mut output = Vec::with_capacity(s.projection.len());
+        for item in &s.projection {
+            let (e, alias) = match item {
+                SelectItem::UnnamedExpr(e) => (e, None),
+                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias))),
+                other => return Err(unsupported(&format!("select item `{other}` without FROM"))),
+            };
+            let bound = Binder {
+                columns: &NoColumns,
+                params,
+            }
+            .bind(e, None)?;
+            output.push((alias.unwrap_or_else(|| output_name(e)), bound));
         }
-        return constant_row(&s.projection, params);
+        let filter = match &s.selection {
+            None => None,
+            Some(w) => Some(
+                Binder {
+                    columns: &NoColumns,
+                    params,
+                }
+                .bind_predicate(w, "WHERE")?,
+            ),
+        };
+        return Ok(Plan::Select(SelectPlan {
+            source: Source::One { filter },
+            output,
+        }));
     }
+
     let [from] = s.from.as_slice() else {
         return Err(unsupported("multiple FROM items"));
     };
-    if !from.joins.is_empty() {
-        return Err(unsupported("JOIN"));
-    }
-    let TableFactor::Table {
-        name, alias, args, ..
-    } = &from.relation
-    else {
-        return Err(unsupported("subqueries and table functions in FROM"));
-    };
-    if args.is_some() {
-        return Err(unsupported("table functions"));
-    }
-    let table_name = table_name(name)?;
-    let table = lookup(catalog, &table_name)?;
+    let (table, qualifier) = target_table(from, catalog)?;
     let scope = Scope {
-        table: &table,
-        qualifier: alias.as_ref().map_or(table_name, |a| ident(&a.name)),
+        columns: &table.columns,
+        qualifier: &qualifier,
     };
-
+    let all_columns = |out: &mut Vec<(String, Expr)>| {
+        for (i, c) in table.columns.iter().enumerate() {
+            out.push((c.name.clone(), Expr::Column(i, c.data_type)));
+        }
+    };
     let mut output = Vec::new();
     for item in &s.projection {
         match item {
-            SelectItem::Wildcard(_) => {
-                output.extend((0..table.columns.len()).map(|i| scope.output(i, None)));
-            }
+            SelectItem::Wildcard(_) => all_columns(&mut output),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(q), _)
                 if q.0.len() == 1 =>
             {
                 let ObjectNamePart::Identifier(qi) = &q.0[0] else {
                     return Err(unsupported(&format!("{q}.*")));
                 };
-                if ident(qi) != scope.qualifier {
+                if ident(qi) != qualifier {
                     return Err(Error::new(
                         SqlState::UNDEFINED_TABLE,
                         format!("missing FROM-clause entry for table \"{}\"", ident(qi)),
                     ));
                 }
-                output.extend((0..table.columns.len()).map(|i| scope.output(i, None)));
+                all_columns(&mut output);
             }
             SelectItem::UnnamedExpr(e) => {
-                let i = scope
-                    .column(e)?
-                    .ok_or_else(|| unsupported(&format!("expression `{e}` in select list")))?;
-                output.push(scope.output(i, None));
+                let bound = Binder {
+                    columns: &scope,
+                    params,
+                }
+                .bind(e, None)?;
+                output.push((output_name(e), bound));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                let i = scope
-                    .column(expr)?
-                    .ok_or_else(|| unsupported(&format!("expression `{expr}` in select list")))?;
-                output.push(scope.output(i, Some(ident(alias))));
+                let bound = Binder {
+                    columns: &scope,
+                    params,
+                }
+                .bind(expr, None)?;
+                output.push((ident(alias), bound));
             }
             other => return Err(unsupported(&format!("select item `{other}`"))),
         }
     }
-
-    let mut filter = Vec::new();
-    let mut unsatisfiable = false;
-    if let Some(selection) = &s.selection {
-        let mut conjuncts = Vec::new();
-        split_and(selection, &mut conjuncts);
-        for c in conjuncts {
-            match equality(&scope, c, params)? {
-                Some(pair) => filter.push(pair),
-                None => unsatisfiable = true,
-            }
-        }
-    }
-
-    let access = if unsatisfiable {
-        Access::Empty
-    } else {
-        let pk: Option<Vec<Value>> = table
-            .primary_key
-            .iter()
-            .map(|k| filter.iter().find(|(c, _)| c == k).map(|(_, v)| v.clone()))
-            .collect();
-        pk.map_or(Access::Scan, Access::Get)
-    };
+    let filter = bind_where(&table, &qualifier, s.selection.as_ref(), params)?;
     Ok(Plan::Select(SelectPlan {
-        table,
+        source: Source::Table(Box::new(scan(table, filter)?)),
         output,
-        access,
-        filter,
     }))
 }
 
-/// `SELECT expr, …` without FROM: constants, parameters, casts and a few
-/// session functions (what drivers and tools send on connect).
-fn constant_row(items: &[SelectItem], params: &mut Params<'_>) -> Result<Plan> {
-    let mut columns = Vec::with_capacity(items.len());
-    let mut row = Vec::with_capacity(items.len());
-    for item in items {
-        let (expr, alias) = match item {
-            SelectItem::UnnamedExpr(e) => (e, None),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias))),
-            other => return Err(unsupported(&format!("select item `{other}` without FROM"))),
-        };
-        let (scalar, dt, name) = scalar(expr, params)?;
-        columns.push((alias.unwrap_or(name), dt));
-        row.push(scalar);
-    }
-    Ok(Plan::Values { columns, row })
+// ---------------------------------------------------------------- access paths
+
+/// How an equality `column = constant` can be used for a key lookup.
+enum KeyUse {
+    Value(Value),
+    /// The equality can never hold (NULL, or a value the column cannot hold).
+    Never,
+    /// Not usable in a key (float columns); the filter still applies.
+    NotKeyable,
 }
 
-fn scalar(expr: &Expr, params: &mut Params<'_>) -> Result<(Scalar, DataType, String)> {
-    let unnamed = || "?column?".to_owned();
-    match expr {
-        Expr::Nested(inner) => scalar(inner, params),
-        Expr::Value(v) => match &v.value {
-            ast::Value::Placeholder(p) => {
-                let (value, dt) = params.resolve_untyped(Params::index(p)?)?;
-                Ok((Scalar::Const(value), dt, unnamed()))
-            }
-            _ => {
-                let (value, dt) = natural(&Literal::from_expr(expr)?)?;
-                Ok((Scalar::Const(value), dt, unnamed()))
-            }
+fn key_value(v: Value, ty: DataType) -> KeyUse {
+    match (v, ty) {
+        (Value::Null, _) => KeyUse::Never,
+        (_, DataType::Float8) => KeyUse::NotKeyable,
+        (Value::Int(i), t) if t.is_integer() => match expr::cast(Value::Int(i), t, None) {
+            Ok(v) => KeyUse::Value(v),
+            Err(_) => KeyUse::Never,
         },
-        Expr::UnaryOp { .. } => {
-            let (value, dt) = natural(&Literal::from_expr(expr)?)?;
-            Ok((Scalar::Const(value), dt, unnamed()))
-        }
-        Expr::Cast { data_type: dt, .. } => {
-            let target = data_type(dt)?;
-            let v = value(expr, target, short_name(target), params)?;
-            Ok((Scalar::Const(v), target, short_name(target).to_owned()))
-        }
-        Expr::Function(f) => {
-            let no_args = match &f.args {
-                ast::FunctionArguments::None => true,
-                ast::FunctionArguments::List(l) => l.args.is_empty(),
-                ast::FunctionArguments::Subquery(_) => false,
-            };
-            let name = f.name.to_string().to_ascii_lowercase();
-            let scalar = match name.as_str() {
-                "version" | "pg_catalog.version" => Scalar::Version,
-                "current_database" | "pg_catalog.current_database" => Scalar::CurrentDatabase,
-                "current_schema" | "pg_catalog.current_schema" => Scalar::CurrentSchema,
-                "current_user" | "session_user" | "user" => Scalar::CurrentUser,
-                _ => return Err(unsupported(&format!("function {name}()"))),
-            };
-            if !no_args {
-                return Err(Error::new(
-                    SqlState::UNDEFINED_FUNCTION,
-                    format!("function {name} does not accept arguments"),
-                ));
+        (Value::Float(x), t) if t.is_integer() => {
+            if x.fract() == 0.0 && x.is_finite() && x.abs() < 9.3e18 {
+                key_value(Value::Int(x as i64), t)
+            } else {
+                KeyUse::Never
             }
-            let column = name.rsplit('.').next().unwrap_or(&name).to_owned();
-            Ok((scalar, DataType::Text, column))
         }
-        other => Err(unsupported(&format!("expression `{other}` without FROM"))),
+        (Value::Text(s), DataType::Varchar(Some(n))) if s.chars().count() > n as usize => {
+            KeyUse::Never
+        }
+        (v @ Value::Text(_), t) if t.is_string() => KeyUse::Value(v),
+        (v @ Value::Bool(_), DataType::Bool) => KeyUse::Value(v),
+        _ => KeyUse::NotKeyable,
     }
 }
 
-fn split_and<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
-    match expr {
-        Expr::BinaryOp {
+/// Picks the access path for `filter`: a primary key lookup when every key
+/// column is fixed by `col = constant`, else the index with the most fixed
+/// leading columns, else a full scan. The filter is always re-applied.
+fn scan(table: TableDef, filter: Option<Expr>) -> Result<Scan> {
+    let access = match &filter {
+        None => Access::Scan,
+        Some(f) if f.is_constant() => {
+            if f.holds(&[], &NoSession)? {
+                Access::Scan
+            } else {
+                Access::Empty
+            }
+        }
+        Some(f) => choose_access(&table, f)?,
+    };
+    Ok(Scan {
+        table,
+        access,
+        filter,
+    })
+}
+
+fn choose_access(table: &TableDef, filter: &Expr) -> Result<Access> {
+    let mut fixed: BTreeMap<usize, Value> = BTreeMap::new();
+    for c in filter.conjuncts() {
+        if c.is_constant() {
+            if !c.holds(&[], &NoSession)? {
+                return Ok(Access::Empty);
+            }
+            continue;
+        }
+        let Expr::Compare {
+            op: CmpOp::Eq,
             left,
-            op: BinaryOperator::And,
             right,
-        } => {
-            split_and(left, out);
-            split_and(right, out);
+        } = c
+        else {
+            continue;
+        };
+        let (col, other) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(i, _), o) if o.is_constant() => (*i, o),
+            (o, Expr::Column(i, _)) if o.is_constant() => (*i, o),
+            _ => continue,
+        };
+        match key_value(other.eval(&[], &NoSession)?, table.columns[col].data_type) {
+            KeyUse::Never => return Ok(Access::Empty),
+            KeyUse::NotKeyable => {}
+            KeyUse::Value(v) => {
+                if let Some(prev) = fixed.get(&col)
+                    && expr::compare(prev, &v) != Some(std::cmp::Ordering::Equal)
+                {
+                    return Ok(Access::Empty); // col = 1 AND col = 2
+                }
+                fixed.insert(col, v);
+            }
         }
-        Expr::Nested(inner) => split_and(inner, out),
-        other => out.push(other),
     }
+    let pk: Option<Vec<Value>> = table
+        .primary_key
+        .iter()
+        .map(|k| fixed.get(k).cloned())
+        .collect();
+    if let Some(pk) = pk {
+        return Ok(Access::Get(pk));
+    }
+    let leading = |idx: &IndexDef| {
+        idx.columns
+            .iter()
+            .take_while(|c| fixed.contains_key(c))
+            .count()
+    };
+    let best = table
+        .indexes
+        .iter()
+        .map(|idx| {
+            (
+                leading(idx),
+                idx.unique && leading(idx) == idx.columns.len(),
+                idx,
+            )
+        })
+        .filter(|(n, _, _)| *n > 0)
+        .max_by_key(|(n, full_unique, _)| (*full_unique, *n));
+    Ok(match best {
+        Some((n, _, idx)) => Access::Index {
+            index: idx.clone(),
+            values: idx.columns[..n].iter().map(|c| fixed[c].clone()).collect(),
+        },
+        None => Access::Scan,
+    })
 }
 
-/// Binds `column = literal` (either side). `Ok(None)` means the predicate is
-/// never true: a NULL comparison, or a fractional number against an integer.
-fn equality(
-    scope: &Scope<'_>,
-    expr: &Expr,
-    params: &mut Params<'_>,
-) -> Result<Option<(usize, Value)>> {
-    let unsupported_predicate = || {
-        unsupported(&format!(
-            "predicate `{expr}` (v0.1 supports `column = literal` joined by AND)"
-        ))
-    };
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = expr
-    else {
-        return Err(unsupported_predicate());
-    };
-    let (index, other) = match (scope.column(left)?, scope.column(right)?) {
-        (Some(i), None) => (i, right.as_ref()),
-        (None, Some(i)) => (i, left.as_ref()),
-        _ => return Err(unsupported_predicate()),
-    };
-    let col = &scope.table.columns[index];
-    // Parameters and casts carry their own type: convert, NULL never matches.
-    let is_plain_literal = !matches!(other, Expr::Cast { .. })
-        && !matches!(other, Expr::Value(v) if matches!(v.value, ast::Value::Placeholder(_)));
-    if !is_plain_literal {
-        let v = value(other, col.data_type, &col.name, params)?;
-        return Ok((!v.is_null()).then_some((index, v)));
-    }
-    let lit = Literal::from_expr(other)?;
-    if lit == Literal::Null {
-        return Ok(None);
-    }
-    if let Literal::Number(n) = &lit
-        && col.data_type.is_integer()
-        && n.parse::<i64>().is_err()
-        && n.parse::<f64>().is_ok_and(|x| x.fract() != 0.0)
-    {
-        return Ok(None);
-    }
-    match coerce(&lit, col.data_type, &col.name) {
-        Ok(v) => Ok(Some((index, v))),
-        Err(e) if e.state == SqlState::DATATYPE_MISMATCH => Err(Error::new(
-            SqlState::UNDEFINED_FUNCTION,
-            format!(
-                "operator does not exist: {} = {}",
-                col.data_type,
-                lit.type_name()
-            ),
-        )),
-        // A value that does not fit the column type can never be equal to it.
-        Err(e)
-            if e.state == SqlState::NUMERIC_VALUE_OUT_OF_RANGE
-                || e.state == SqlState::STRING_DATA_RIGHT_TRUNCATION =>
-        {
-            Ok(None)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Plan;
+
+    struct Catalog(TableDef);
+
+    impl CatalogReader for Catalog {
+        fn table(&self, name: &str) -> Result<Option<TableDef>> {
+            Ok((name == self.0.name).then(|| self.0.clone()))
         }
-        Err(e) => Err(e),
+        fn relation_exists(&self, name: &str) -> Result<bool> {
+            Ok(name == self.0.name || self.0.index(name).is_some())
+        }
+    }
+
+    fn catalog() -> Catalog {
+        let mut t = TableDef::new(
+            1000,
+            "t".into(),
+            vec![
+                Column::new("id", DataType::Int4, false),
+                Column::new("a", DataType::Text, true),
+                Column::new("b", DataType::Int8, true),
+                Column::new("f", DataType::Float8, true),
+            ],
+            vec![0],
+        )
+        .unwrap();
+        t.indexes = vec![
+            IndexDef {
+                id: 1001,
+                name: "t_a_b".into(),
+                columns: vec![1, 2],
+                unique: false,
+                constraint: false,
+            },
+            IndexDef {
+                id: 1002,
+                name: "t_b_key".into(),
+                columns: vec![2],
+                unique: true,
+                constraint: true,
+            },
+        ];
+        Catalog(t)
+    }
+
+    fn access(sql: &str) -> Access {
+        let stmt = catasql_parser::parse(sql).unwrap().remove(0);
+        match crate::plan(&stmt, &catalog()).unwrap() {
+            Plan::Select(SelectPlan {
+                source: Source::Table(scan),
+                ..
+            }) => scan.access,
+            other => panic!("unexpected plan {other:?}"),
+        }
+    }
+
+    fn index_name(a: &Access) -> Option<(&str, usize)> {
+        match a {
+            Access::Index { index, values } => Some((index.name.as_str(), values.len())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn picks_primary_key_then_indexes() {
+        assert_eq!(
+            access("SELECT * FROM t WHERE id = 7"),
+            Access::Get(vec![Value::Int(7)])
+        );
+        assert_eq!(
+            access("SELECT * FROM t WHERE 7.0 = id AND a = 'x'"),
+            Access::Get(vec![Value::Int(7)])
+        );
+        // Unique index fully fixed beats a longer non-unique prefix.
+        assert_eq!(
+            index_name(&access("SELECT * FROM t WHERE a = 'x' AND b = 2")),
+            Some(("t_b_key", 1))
+        );
+        assert_eq!(
+            index_name(&access("SELECT * FROM t WHERE a = 'x'")),
+            Some(("t_a_b", 1))
+        );
+        assert_eq!(
+            index_name(&access("SELECT * FROM t WHERE b = 2 + 3")),
+            Some(("t_b_key", 1))
+        );
+        // Only leading columns count; ranges and floats fall back to a scan.
+        assert_eq!(access("SELECT * FROM t WHERE id > 3"), Access::Scan);
+        assert_eq!(access("SELECT * FROM t WHERE f = 1.5"), Access::Scan);
+        assert_eq!(
+            access("SELECT * FROM t WHERE a = 'x' OR b = 2"),
+            Access::Scan
+        );
+    }
+
+    #[test]
+    fn impossible_predicates_read_nothing() {
+        assert_eq!(access("SELECT * FROM t WHERE id = 1.5"), Access::Empty);
+        assert_eq!(access("SELECT * FROM t WHERE id = NULL"), Access::Empty);
+        assert_eq!(
+            access("SELECT * FROM t WHERE id = 3000000000"),
+            Access::Empty
+        );
+        assert_eq!(
+            access("SELECT * FROM t WHERE id = 1 AND id = 2"),
+            Access::Empty
+        );
+        assert_eq!(
+            access("SELECT * FROM t WHERE false AND a = 'x'"),
+            Access::Empty
+        );
+        assert_eq!(access("SELECT * FROM t WHERE 1 = 1"), Access::Scan);
     }
 }

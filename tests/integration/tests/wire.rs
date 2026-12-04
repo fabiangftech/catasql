@@ -470,3 +470,52 @@ async fn rust_client_with_catasql_urls() {
     assert_eq!(err.sqlstate(), Some(SqlState::SERIALIZATION_FAILURE));
     assert!(err.is_retryable());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_and_delete_over_the_wire() {
+    let server = start().await;
+    let client = connect(server.port, "alice", "s3cret", "catasql")
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE stock (sku TEXT PRIMARY KEY, qty INT NOT NULL CHECK (qty >= 0));
+             CREATE INDEX stock_qty ON stock (qty);
+             INSERT INTO stock VALUES ('a', 5), ('b', 0), ('c', 7)",
+        )
+        .await
+        .unwrap();
+
+    // `qty - $1` gives $1 the type of qty (int4); the tag carries the count.
+    let take = client
+        .prepare("UPDATE stock SET qty = qty - $1 WHERE sku = $2")
+        .await
+        .unwrap();
+    assert_eq!(take.params()[0].name(), "int4");
+    assert_eq!(client.execute(&take, &[&2i32, &"a"]).await.unwrap(), 1);
+    assert_eq!(client.execute(&take, &[&2i32, &"zz"]).await.unwrap(), 0);
+    let err = client.execute(&take, &[&10i32, &"c"]).await.unwrap_err();
+    assert_eq!(sqlstate(&err), "23514");
+
+    let row = client
+        .query_one("SELECT sku FROM stock WHERE qty = $1", &[&3i32])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "a");
+
+    assert_eq!(
+        client
+            .execute("DELETE FROM stock WHERE qty < $1", &[&4i32])
+            .await
+            .unwrap(),
+        2
+    );
+    let left: Vec<String> = client
+        .query("SELECT sku FROM stock", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(left, ["c"]);
+}
