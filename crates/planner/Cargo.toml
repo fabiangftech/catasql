@@ -1,11 +1,16 @@
 [package]
 name = "catasql-planner"
-description = "CataSQL binder, logical and physical planner"
+description = "CataSQL binder and planner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+catasql-catalog.workspace = true
+catasql-core.workspace = true
+catasql-parser.workspace = true
 
 [lints]
 workspace = true

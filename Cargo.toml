@@ -30,6 +30,10 @@ repository = "https://github.com/fabiangftech/catasql"
 catasql-core = { path = "crates/core", version = "0.1.0" }
 catasql-storage = { path = "crates/storage", version = "0.1.0" }
 catasql-transaction = { path = "crates/transaction", version = "0.1.0" }
+catasql-catalog = { path = "crates/catalog", version = "0.1.0" }
+catasql-parser = { path = "crates/parser", version = "0.1.0" }
+catasql-planner = { path = "crates/planner", version = "0.1.0" }
+catasql-executor = { path = "crates/executor", version = "0.1.0" }
 
 # External
 thiserror = "2"

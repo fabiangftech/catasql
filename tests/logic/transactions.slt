@@ -1,0 +1,117 @@
+# Explicit transactions, the failed state and snapshot isolation between sessions.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, v TEXT)
+
+# ROLLBACK discards writes.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+query T
+SELECT v FROM t WHERE id = 1
+----
+a
+
+statement ok
+ROLLBACK
+
+query I
+SELECT id FROM t
+----
+
+# DDL is transactional too.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE tmp (id INT PRIMARY KEY)
+
+statement ok
+ROLLBACK
+
+statement error (42P01)
+SELECT * FROM tmp
+
+# After an error the transaction is aborted until it ends (25P02).
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1, 'a')
+
+statement error (23505)
+INSERT INTO t VALUES (1, 'b')
+
+statement error (25P02)
+SELECT * FROM t
+
+# COMMIT of a failed transaction rolls it back.
+statement ok
+COMMIT
+
+query I
+SELECT id FROM t
+----
+
+# Snapshot isolation: a transaction does not see later commits.
+connection a
+statement ok
+BEGIN
+
+connection a
+query I
+SELECT id FROM t
+----
+
+connection b
+statement ok
+INSERT INTO t VALUES (10, 'from b')
+
+connection a
+query I
+SELECT id FROM t
+----
+
+connection a
+statement ok
+COMMIT
+
+connection a
+query IT
+SELECT * FROM t
+----
+10 from b
+
+# Write-write conflict: first committer wins, the other gets 40001.
+# (PostgreSQL would block b and report 23505; CataSQL is optimistic.)
+connection a
+statement ok
+BEGIN
+
+connection b
+statement ok
+BEGIN
+
+connection a
+statement ok
+INSERT INTO t VALUES (20, 'a wins')
+
+connection b
+statement ok
+INSERT INTO t VALUES (20, 'b loses')
+
+connection a
+statement ok
+COMMIT
+
+connection b
+statement error (40001)
+COMMIT
+
+query T
+SELECT v FROM t WHERE id = 20
+----
+a wins

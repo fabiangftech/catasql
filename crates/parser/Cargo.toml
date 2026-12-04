@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+catasql-core.workspace = true
+sqlparser = "0.64.0"
+
 [lints]
 workspace = true

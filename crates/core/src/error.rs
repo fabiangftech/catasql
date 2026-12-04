@@ -41,6 +41,17 @@ impl SqlState {
     pub const INTERNAL_ERROR: SqlState = SqlState::new(b"XX000");
     pub const DATA_CORRUPTED: SqlState = SqlState::new(b"XX001");
     pub const IO_ERROR: SqlState = SqlState::new(b"58030");
+    pub const STRING_DATA_RIGHT_TRUNCATION: SqlState = SqlState::new(b"22001");
+    pub const NUMERIC_VALUE_OUT_OF_RANGE: SqlState = SqlState::new(b"22003");
+    pub const INVALID_TEXT_REPRESENTATION: SqlState = SqlState::new(b"22P02");
+    pub const IN_FAILED_SQL_TRANSACTION: SqlState = SqlState::new(b"25P02");
+    pub const INVALID_SCHEMA_NAME: SqlState = SqlState::new(b"3F000");
+    pub const DUPLICATE_COLUMN: SqlState = SqlState::new(b"42701");
+    pub const UNDEFINED_OBJECT: SqlState = SqlState::new(b"42704");
+    pub const DATATYPE_MISMATCH: SqlState = SqlState::new(b"42804");
+    pub const UNDEFINED_FUNCTION: SqlState = SqlState::new(b"42883");
+    pub const DUPLICATE_TABLE: SqlState = SqlState::new(b"42P07");
+    pub const INVALID_TABLE_DEFINITION: SqlState = SqlState::new(b"42P16");
 }
 
 impl fmt::Debug for SqlState {

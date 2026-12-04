@@ -1,11 +1,19 @@
 [package]
 name = "catasql-executor"
-description = "CataSQL row executor"
+description = "CataSQL executor and embedded sessions"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+catasql-catalog.workspace = true
+catasql-core.workspace = true
+catasql-parser.workspace = true
+catasql-planner.workspace = true
+catasql-storage.workspace = true
+catasql-transaction.workspace = true
 
 [lints]
 workspace = true

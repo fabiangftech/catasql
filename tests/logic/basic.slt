@@ -1,0 +1,138 @@
+# CREATE TABLE, INSERT and SELECT (v0.1 step 3).
+# A full scan returns rows in primary key order.
+
+statement ok
+CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL, price DOUBLE PRECISION, active BOOLEAN)
+
+statement count 3
+INSERT INTO items VALUES (3, 'fig', NULL, NULL), (1, 'apple', 1.5, true), (2, 'pear', 2, false)
+
+query ITRT
+SELECT * FROM items
+----
+1 apple 1.5 t
+2 pear 2 f
+3 fig NULL NULL
+
+# Point lookup by primary key.
+query T
+SELECT name FROM items WHERE id = 2
+----
+pear
+
+query T
+SELECT name FROM items WHERE id = 42
+----
+
+# Filter on a non-key column (full scan + filter).
+query I
+SELECT id FROM items WHERE name = 'fig'
+----
+3
+
+query T
+SELECT name FROM items WHERE id = 1 AND name = 'pear'
+----
+
+# Comparing with NULL is never true.
+query I
+SELECT id FROM items WHERE price = NULL
+----
+
+# Column list in any order; missing columns are NULL.
+statement count 1
+INSERT INTO items (name, id) VALUES ('kiwi', 4)
+
+query ITRT
+SELECT id, name, price, active FROM items WHERE id = 4
+----
+4 kiwi NULL NULL
+
+# Aliases, qualified names, the public schema and case folding.
+query T
+SELECT i.name AS n FROM items AS i WHERE i.id = 1
+----
+apple
+
+query I
+SELECT ID FROM PUBLIC.ITEMS WHERE Name = 'pear'
+----
+2
+
+query TI
+SELECT name, id FROM items WHERE 3 = id
+----
+fig 3
+
+# Quoted identifiers keep their case.
+statement ok
+CREATE TABLE "Mixed" ("Key" INT PRIMARY KEY)
+
+statement ok
+INSERT INTO "Mixed" VALUES (1)
+
+query I
+SELECT "Key" FROM "Mixed"
+----
+1
+
+statement error (42P01)
+SELECT * FROM mixed
+
+# Composite primary key: rows sort by (warehouse, sku).
+statement ok
+CREATE TABLE stock (warehouse TEXT, sku TEXT, qty INT NOT NULL, PRIMARY KEY (warehouse, sku))
+
+statement ok
+INSERT INTO stock VALUES ('b', 'x', 1), ('a', 'y', 2), ('a', 'x', 3), ('', 'z', 4)
+
+query TTI
+SELECT * FROM stock
+----
+(empty) z 4
+a x 3
+a y 2
+b x 1
+
+query I
+SELECT qty FROM stock WHERE sku = 'y' AND warehouse = 'a'
+----
+2
+
+# Negative integers sort before positive ones.
+statement ok
+CREATE TABLE nums (n INT PRIMARY KEY)
+
+statement ok
+INSERT INTO nums VALUES (7), (-5), (0), (-100)
+
+query I
+SELECT n FROM nums
+----
+-100
+-5
+0
+7
+
+# Text primary keys, including a NUL-free unicode value.
+statement ok
+CREATE TABLE tags (tag VARCHAR(20) PRIMARY KEY, n SMALLINT)
+
+statement ok
+INSERT INTO tags VALUES ('ñandú', 1), ('apple', 2), ('Zebra', 3)
+
+query TI
+SELECT * FROM tags
+----
+Zebra 3
+apple 2
+ñandú 1
+
+# CREATE TABLE IF NOT EXISTS on an existing table is a no-op.
+statement ok
+CREATE TABLE IF NOT EXISTS items (x INT PRIMARY KEY)
+
+query I
+SELECT id FROM items WHERE id = 1
+----
+1

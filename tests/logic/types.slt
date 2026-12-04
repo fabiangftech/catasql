@@ -1,0 +1,69 @@
+# Literal coercion follows PostgreSQL.
+
+statement ok
+CREATE TABLE ints (id INT PRIMARY KEY, s SMALLINT, b BIGINT)
+
+# Quoted strings are parsed by the column type; fractions round half away from zero.
+statement ok
+INSERT INTO ints VALUES ('1', ' 2 ', 2.5), (2, -2.5, -9223372036854775808)
+
+query III
+SELECT * FROM ints
+----
+1 2 3
+2 -3 -9223372036854775808
+
+statement error (22003)
+INSERT INTO ints VALUES (3, 32768, 0)
+
+statement error (22003)
+INSERT INTO ints VALUES (2147483648, 0, 0)
+
+statement error (22003)
+INSERT INTO ints VALUES (3, 0, 9223372036854775808)
+
+statement error (22P02)
+INSERT INTO ints VALUES ('abc', 0, 0)
+
+statement error (42804)
+INSERT INTO ints VALUES (3, true, 0)
+
+# Comparisons: a fraction never equals an integer; quoted numbers work.
+query I
+SELECT id FROM ints WHERE id = 1.5
+----
+
+query I
+SELECT id FROM ints WHERE id = '2'
+----
+2
+
+statement ok
+CREATE TABLE misc (k TEXT PRIMARY KEY, flag BOOLEAN, x DOUBLE PRECISION, code VARCHAR(3))
+
+statement ok
+INSERT INTO misc VALUES ('a', 'yes', 'NaN', 'abc'), ('b', 'off', '-Infinity', NULL), ('c', 'T', 1e3, '')
+
+query TTRT
+SELECT * FROM misc
+----
+a t NaN abc
+b f -Infinity NULL
+c t 1000 (empty)
+
+statement error (22001)
+INSERT INTO misc VALUES ('d', true, 0, 'abcd')
+
+statement error (22P02)
+INSERT INTO misc VALUES ('d', 'maybe', 0, NULL)
+
+statement error (42804)
+INSERT INTO misc VALUES (1, true, 0, NULL)
+
+statement error (42883)
+SELECT k FROM misc WHERE k = 1
+
+query T
+SELECT k FROM misc WHERE flag = false
+----
+b

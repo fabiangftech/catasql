@@ -19,6 +19,8 @@ catasql-storage.workspace = true
 catasql-transaction.workspace = true
 
 [dev-dependencies]
+catasql-executor.workspace = true
+sqllogictest = "0.29.1"
 tempfile = "3"
 
 [lints]
