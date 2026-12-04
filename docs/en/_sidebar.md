@@ -41,6 +41,10 @@
   - [Strategy](/en/testing/)
   - [Integration & conformance](/en/testing/integration.md)
   - [Stress & benchmarks](/en/testing/stress.md)
+- **Infrastructure**
+  - [AWS ephemeral test machines](/en/infra/)
+- **Lifecycle**
+  - [Build & test cycle](/en/lifecycle/)
 - **Roadmap**
   - [Versions & milestones](/en/roadmap/)
 - **Decisions**
@@ -55,3 +59,4 @@
   - [0008 Simulation testing](/en/decisions/0008-testing.md)
   - [0009 Repository](/en/decisions/0009-repository.md)
   - [0010 Distribution](/en/decisions/0010-distribution.md)
+  - [0011 AWS test infra](/en/decisions/0011-infra.md)

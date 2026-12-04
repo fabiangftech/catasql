@@ -14,6 +14,7 @@ Los ADR registran *por qué* CataSQL está construido como está. Cada uno enlaz
 | [0008](/es/decisions/0008-testing.md) | Simulación determinista desde v0.1 | Aceptada | [testing](/es/research/testing.md) |
 | [0009](/es/decisions/0009-repository.md) | Monorepo con carpetas de una sola palabra | Aceptada | — |
 | [0010](/es/decisions/0010-distribution.md) | Multi-Raft detrás de un trait `Replicator`; timestamps HLC desde v0.1 | Propuesta | [distribución](/es/research/distribution.md) |
+| [0011](/es/decisions/0011-infra.md) | Pruebas pesadas en EC2 efímeras de AWS administradas con Terraform (`infra/`) | Aceptada | [pruebas](/es/research/testing.md) |
 
 ## Plantilla
 

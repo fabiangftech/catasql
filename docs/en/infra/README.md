@@ -1,0 +1,123 @@
+# Infrastructure — Ephemeral test machines on AWS
+
+Heavy tests do **not** run on laptops or shared CI runners. They run on **temporary EC2 machines** that **Terraform** creates for each run and destroys afterwards. Heavy tests means crash loops, Jepsen, soak runs, fuzzing campaigns and macro benchmarks.
+
+All infrastructure code lives in the **`infra/`** folder at the root of the repository.
+
+> [!WARNING]
+> No AWS machine is permanent. Every resource is created for **one run**, tagged with an expiry, and destroyed when the run ends, whether it passed or failed.
+
+## Why AWS + ephemeral EC2
+
+| Need | How ephemeral EC2 solves it |
+|---|---|
+| Reproducible benchmarks | The same instance type, AMI and disk for every run, recorded in the report |
+| Real disks for durability tests | Local NVMe (instance store) and EBS, for fsync behaviour, LazyFS and dm-flakey |
+| Clusters for Jepsen / Raft | N database nodes + 1 control node in one placement group |
+| Cost control | Machines exist only while a run is active; spot instances for fault-tolerant jobs |
+| Clean state | Every run starts from a fresh AMI, so state never leaks between runs |
+
+## `infra/` layout
+
+```text
+infra/
+├── README.md
+├── Makefile                 # make up / run / collect / down
+├── versions.tf              # Terraform + AWS provider pins
+├── backend.tf               # S3 remote state (use_lockfile = true)
+├── modules/
+│   ├── network/             # VPC, private subnets, security groups, S3 VPC endpoint
+│   ├── node/                # EC2 instance for catasqld (instance store / EBS, user-data)
+│   ├── loadgen/             # load generators (go-tpc, go-ycsb, pgbench, OMB, k6)
+│   ├── control/             # Jepsen control node
+│   └── artifacts/           # S3 bucket for binaries and results (lifecycle rules)
+├── stacks/
+│   ├── bench/               # 1 node + 1–2 loadgen, dedicated tenancy optional
+│   ├── stress/              # crash / LazyFS / dm-flakey (1 node, spot)
+│   ├── soak/                # 24 h mixed workload (1 node + loadgen)
+│   ├── jepsen/              # 5 nodes + control, cluster placement group
+│   └── fuzz/                # N spot instances for cargo-fuzz / SQLancer / long DST
+├── scripts/                 # cloud-init, run wrappers, result upload, reaper
+└── images/                  # Packer template for the test AMI (Rust toolchain, LazyFS, tools)
+```
+
+Every folder name is a single word, following the [repository rule](/en/repository/).
+
+## Credentials
+
+| Context | Mechanism |
+|---|---|
+| Local developer machine | `.env` at the repository root (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, optional `AWS_PROFILE`). **`.env` is in `.gitignore` and must never be committed.** It is loaded by `infra/Makefile` (`include ../.env`). |
+| GitHub Actions | **OIDC → IAM role** (`aws-actions/configure-aws-credentials` with `role-to-assume`). No long-lived keys are stored in GitHub. |
+| EC2 instances | Instance profile limited to the run's S3 prefix (`s3://<artifacts>/runs/<run_id>/*`) |
+
+Least privilege: the Terraform role can only manage resources tagged `project=catasql`, in one region.
+
+## Lifecycle of a run
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CI as GitHub Actions / developer
+    participant S3 as S3 artifacts
+    participant TF as Terraform (infra/stacks/X)
+    participant EC2 as Ephemeral EC2
+    CI->>CI: cargo build --release (commit SHA)
+    CI->>S3: upload catasqld + test bundle to runs/RUN_ID/
+    CI->>TF: terraform apply -var run_id=RUN_ID -var sha=SHA
+    TF->>EC2: launch instances (tags: run_id, sha, expires_at)
+    EC2->>S3: download binaries for SHA
+    EC2->>EC2: run scenario (crash, jepsen, bench, soak, fuzz)
+    EC2->>S3: upload results, HDR histograms, logs, seeds
+    CI->>S3: collect results into benchmarks/reports or issues
+    CI->>TF: terraform destroy (always, even on failure)
+    Note over EC2: safety net: shutdown timer + reaper Lambda
+```
+
+### Commands (`infra/Makefile`)
+
+```bash
+make -C infra up      STACK=stress SHA=$(git rev-parse HEAD)   # terraform apply in its own workspace
+make -C infra run     STACK=stress SCENARIO=kill9-oltp         # runs the scenario over SSM (no SSH keys)
+make -C infra collect STACK=stress                             # downloads results from S3
+make -C infra down    STACK=stress                             # terraform destroy
+make -C infra all     STACK=bench  SCENARIO=tpcc-w100          # up → run → collect → down (trap on failure)
+```
+
+Each run uses its own **Terraform workspace** (`<stack>-<run_id>`), so parallel runs never share state.
+
+## Guard rails against forgotten machines
+
+| Layer | Mechanism |
+|---|---|
+| Terraform | `make all` runs `down` in a shell `trap` on exit, even on failure |
+| Instance | `instance_initiated_shutdown_behavior = "terminate"` + user-data `shutdown -h +<max_minutes>` (default 240; soak 1,560) |
+| Tags | `project=catasql`, `run_id`, `sha`, `owner`, `expires_at` on every resource |
+| Reaper | A scheduled job (EventBridge + Lambda, or a nightly GitHub Action) terminates anything whose `expires_at` has passed and runs `terraform destroy` on stale workspaces |
+| Budget | AWS Budgets alarm on monthly spend for `project=catasql` |
+
+## Instance profiles (candidates to validate)
+
+| Stack | Role | Candidate family | Purchase |
+|---|---|---|---|
+| `bench` | catasqld | Storage-optimized with local NVMe (e.g. `i4i`), x86 and Graviton variants | On-demand (stable results) |
+| `bench` | Load generator | Compute-optimized (e.g. `c7i`) | On-demand |
+| `stress` | catasqld + LazyFS / dm-flakey | General purpose with EBS + instance store | Spot |
+| `jepsen` | 5 DB nodes + 1 control | General purpose, one cluster placement group | On-demand |
+| `fuzz` | cargo-fuzz, SQLancer, long DST | Compute-optimized | Spot |
+| `soak` | catasqld + loadgen, 24 h | Same as `bench` | On-demand |
+
+Every report records the instance type, AMI ID, kernel, disk and measured fsync latency (see [Stress & benchmarks](/en/testing/stress.md)). Results from different instance types are never compared.
+
+## Network and security
+
+- Private subnets only. Access goes through **SSM Session Manager** (no inbound SSH, no public IPs). S3 is reached through a VPC endpoint.
+- Security groups allow traffic only between the nodes of the same run.
+- Test data is synthetic. No production data is ever copied to test machines.
+
+## Terraform conventions
+
+- State lives in an S3 backend with locking (`use_lockfile = true`). The state bucket is versioned and encrypted. It is the only long-lived resource, together with the artifacts bucket and the reaper.
+- Provider and module versions are pinned in `versions.tf`.
+- `terraform fmt -check`, `terraform validate` and `tflint` run in CI on changes to `infra/**`.
+- No hard-coded account IDs or regions: they come from variables or `.env`.

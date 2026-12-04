@@ -21,6 +21,8 @@ flowchart BT
     L0 --> L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7 --> L8 --> L9 --> L10 --> L11
 ```
 
+> Las capas **L7–L9 y los macro benchmarks (L11)** corren en **máquinas EC2 efímeras de AWS** que Terraform crea y destruye (`infra/`). Ver [Infraestructura](/es/infra/) y el [ciclo de construcción y pruebas](/es/lifecycle/).
+
 | Capa | Carpeta | Frecuencia | ¿Bloquea el merge? |
 |---|---|---|:---:|
 | L0 Estático | CI | Cada PR | ✅ |

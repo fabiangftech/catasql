@@ -19,6 +19,8 @@
 | Drivers | `drivers/` | JDBC y módulos cliente para TypeScript, Python, Go y Rust |
 | Repositorio | `repository/` | Estructura del monorepo, rutas de carpetas y reglas de nomenclatura |
 | Pruebas | `testing/` | Pirámide de pruebas, integración, conformidad, estrés y benchmarks |
+| Infraestructura | `infra/` | Máquinas de prueba EC2 efímeras en AWS administradas con Terraform |
+| Ciclo de vida | `lifecycle/` | Cómo se construye y prueba el proyecto: loops interno, de PR, nocturno (AWS) y de release |
 | Roadmap | `roadmap/` | Versiones, hitos, criterios de salida |
 | Decisiones | `decisions/` | Architecture Decision Records (ADR) |
 

@@ -70,6 +70,7 @@ catasql/
 ├── deploy/
 │   ├── docker/
 │   └── helm/
+├── infra/                      # Terraform: ephemeral AWS EC2 test machines (modules/, stacks/, scripts/, images/)
 ├── tools/                      # xtask-style dev automation
 └── docs/                       # this documentation (docsify, en/es)
 ```
@@ -87,6 +88,7 @@ catasql/
 | Add an SQL regression test | `tests/logic/<area>/*.slt` |
 | Add a driver conformance case | `tests/conformance/cases/*.yaml` |
 | Add a stress scenario | `stress/soak/` or `stress/crash/` |
+| Change the AWS test machines | `infra/modules/` or `infra/stacks/<stack>/` + [Infrastructure](/en/infra/) |
 
 ## Crate dependency graph
 

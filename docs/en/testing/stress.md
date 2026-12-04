@@ -57,6 +57,10 @@ flowchart LR
 | `rules-bulk` | Custom (`EVALUATE RULESET … FOR`) | Evaluations/s, candidates per row |
 | `workflow-steps` | Custom | Transitions/s, timer firing lag |
 
+### Where it runs
+
+Crash, Jepsen, soak, fuzz and macro-benchmark runs execute on **ephemeral AWS EC2** stacks (`infra/stacks/{stress,jepsen,soak,fuzz,bench}`), created and destroyed by Terraform for each run. See [Infrastructure](/en/infra/).
+
 ### Reporting rules (mandatory)
 
 - Record the hardware: CPU model and cores, RAM, disk model and measured fsync latency, filesystem, kernel, instance type.

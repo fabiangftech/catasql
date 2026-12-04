@@ -57,6 +57,10 @@ flowchart LR
 | `rules-bulk` | Personalizado (`EVALUATE RULESET … FOR`) | Evaluaciones/s, candidatos por fila |
 | `workflow-steps` | Personalizado | Transiciones/s, retraso en el disparo de timers |
 
+### Dónde corre
+
+Las ejecuciones de caídas, Jepsen, soak, fuzz y macro benchmarks corren en stacks **EC2 efímeros de AWS** (`infra/stacks/{stress,jepsen,soak,fuzz,bench}`), que Terraform crea y destruye en cada ejecución. Ver [Infraestructura](/es/infra/).
+
 ### Reglas de reporte (obligatorias)
 
 - Registrar el hardware: modelo de CPU y núcleos, RAM, modelo de disco y latencia de fsync medida, sistema de archivos, kernel, tipo de instancia.

@@ -67,6 +67,17 @@ These ideas span many docs pages:
 - **Rules.** Compiled to an immutable, content-hashed IR. An alpha-style candidate index selects which rules to evaluate. Rules are deterministic: no wall-clock time, randomness or I/O.
 - **Workflows.** Declarative state machines stored as MVCC rows. One step is one transaction.
 
+## Test infrastructure (AWS) and build cycle
+
+- Heavy tests run on **ephemeral AWS EC2 machines** that Terraform creates and destroys per run. Heavy tests are crash/LazyFS, Jepsen, soak, fuzz/SQLancer and macro benchmarks.
+- The infrastructure lives in `infra/`:
+  - `modules/`: `network`, `node`, `loadgen`, `control`, `artifacts`;
+  - `stacks/`: `bench`, `stress`, `soak`, `jepsen`, `fuzz`;
+  - `scripts/` and `images/`.
+- Planned entry point: `make -C infra all STACK=<stack> SCENARIO=<name>` (up → run → collect → down). Every resource is tagged with `expires_at`, and destroy must run even when the run fails.
+- **AWS credentials** are in the root `.env`, which is git-ignored and loaded by `infra/Makefile`. Never read, print or commit it. CI uses GitHub OIDC → IAM role, never static keys.
+- The build/test cycle has four loops: inner (local) → PR (GitHub Actions) → nightly (AWS) → release (Jepsen + 24 h soak + exit criteria). See `docs/en/lifecycle/README.md`, `docs/en/infra/README.md` and ADR 0011.
+
 ## Commit conventions
 
 Conventional commits, with the folder name as scope: `feat(events): …`, `fix(storage): …`, `docs: …`.

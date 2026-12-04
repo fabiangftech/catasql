@@ -1,0 +1,123 @@
+# Infraestructura — Máquinas de prueba temporales en AWS
+
+Las pruebas pesadas **no** se ejecutan en laptops ni en runners compartidos de CI. Corren en **máquinas EC2 temporales** que **Terraform** crea para cada ejecución y destruye al terminar. Pruebas pesadas son los loops de caídas, Jepsen, las pruebas de larga duración (soak), las campañas de fuzzing y los macro benchmarks.
+
+Todo el código de infraestructura vive en la carpeta **`infra/`**, en la raíz del repositorio.
+
+> [!WARNING]
+> Ninguna máquina de AWS es permanente. Cada recurso se crea para **una ejecución**, se etiqueta con una fecha de expiración y se destruye al terminar, haya pasado o fallado.
+
+## Por qué AWS + EC2 efímeras
+
+| Necesidad | Cómo la resuelven las EC2 efímeras |
+|---|---|
+| Benchmarks reproducibles | El mismo tipo de instancia, AMI y disco en cada ejecución, registrados en el reporte |
+| Discos reales para pruebas de durabilidad | NVMe local (instance store) y EBS, para el comportamiento de fsync, LazyFS y dm-flakey |
+| Clústeres para Jepsen / Raft | N nodos de base de datos + 1 nodo de control en un placement group |
+| Control de costos | Las máquinas existen solo mientras dura una ejecución; instancias spot para trabajos tolerantes a fallos |
+| Estado limpio | Cada ejecución parte de una AMI nueva, así que nunca queda estado de una ejecución a otra |
+
+## Estructura de `infra/`
+
+```text
+infra/
+├── README.md
+├── Makefile                 # make up / run / collect / down
+├── versions.tf              # versiones fijadas de Terraform + provider AWS
+├── backend.tf               # estado remoto en S3 (use_lockfile = true)
+├── modules/
+│   ├── network/             # VPC, subredes privadas, security groups, endpoint VPC de S3
+│   ├── node/                # instancia EC2 para catasqld (instance store / EBS, user-data)
+│   ├── loadgen/             # generadores de carga (go-tpc, go-ycsb, pgbench, OMB, k6)
+│   ├── control/             # nodo de control de Jepsen
+│   └── artifacts/           # bucket S3 para binarios y resultados (reglas de ciclo de vida)
+├── stacks/
+│   ├── bench/               # 1 nodo + 1–2 loadgen, tenancy dedicada opcional
+│   ├── stress/              # caídas / LazyFS / dm-flakey (1 nodo, spot)
+│   ├── soak/                # carga mixta de 24 h (1 nodo + loadgen)
+│   ├── jepsen/              # 5 nodos + control, placement group tipo cluster
+│   └── fuzz/                # N instancias spot para cargo-fuzz / SQLancer / DST largo
+├── scripts/                 # cloud-init, wrappers de ejecución, subida de resultados, reaper
+└── images/                  # plantilla Packer de la AMI de pruebas (toolchain Rust, LazyFS, herramientas)
+```
+
+Todas las carpetas tienen un nombre de una sola palabra, según la [regla del repositorio](/es/repository/).
+
+## Credenciales
+
+| Contexto | Mecanismo |
+|---|---|
+| Máquina local del desarrollador | `.env` en la raíz del repositorio (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_PROFILE` opcional). **`.env` está en `.gitignore` y nunca se debe commitear.** Lo carga `infra/Makefile` (`include ../.env`). |
+| GitHub Actions | **OIDC → rol IAM** (`aws-actions/configure-aws-credentials` con `role-to-assume`). No se guardan llaves de larga duración en GitHub. |
+| Instancias EC2 | Instance profile limitado al prefijo S3 de la ejecución (`s3://<artifacts>/runs/<run_id>/*`) |
+
+Mínimo privilegio: el rol de Terraform solo puede administrar recursos con la etiqueta `project=catasql`, en una sola región.
+
+## Ciclo de vida de una ejecución
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CI as GitHub Actions / desarrollador
+    participant S3 as Artefactos S3
+    participant TF as Terraform (infra/stacks/X)
+    participant EC2 as EC2 efímera
+    CI->>CI: cargo build --release (SHA del commit)
+    CI->>S3: subir catasqld + bundle de pruebas a runs/RUN_ID/
+    CI->>TF: terraform apply -var run_id=RUN_ID -var sha=SHA
+    TF->>EC2: lanzar instancias (etiquetas: run_id, sha, expires_at)
+    EC2->>S3: descargar binarios del SHA
+    EC2->>EC2: ejecutar escenario (crash, jepsen, bench, soak, fuzz)
+    EC2->>S3: subir resultados, histogramas HDR, logs, semillas
+    CI->>S3: recoger resultados en benchmarks/reports o issues
+    CI->>TF: terraform destroy (siempre, incluso si falla)
+    Note over EC2: red de seguridad: temporizador de apagado + Lambda reaper
+```
+
+### Comandos (`infra/Makefile`)
+
+```bash
+make -C infra up      STACK=stress SHA=$(git rev-parse HEAD)   # terraform apply en su propio workspace
+make -C infra run     STACK=stress SCENARIO=kill9-oltp         # ejecuta el escenario vía SSM (sin llaves SSH)
+make -C infra collect STACK=stress                             # descarga resultados desde S3
+make -C infra down    STACK=stress                             # terraform destroy
+make -C infra all     STACK=bench  SCENARIO=tpcc-w100          # up → run → collect → down (trap si falla)
+```
+
+Cada ejecución usa su propio **workspace de Terraform** (`<stack>-<run_id>`), así que las ejecuciones en paralelo nunca comparten estado.
+
+## Protecciones contra máquinas olvidadas
+
+| Capa | Mecanismo |
+|---|---|
+| Terraform | `make all` ejecuta `down` en un `trap` de shell al salir, incluso si falla |
+| Instancia | `instance_initiated_shutdown_behavior = "terminate"` + `shutdown -h +<max_minutes>` en el user-data (240 por defecto; soak 1.560) |
+| Etiquetas | `project=catasql`, `run_id`, `sha`, `owner`, `expires_at` en todos los recursos |
+| Reaper | Un job programado (EventBridge + Lambda, o una GitHub Action nocturna) termina todo lo que tenga `expires_at` vencido y ejecuta `terraform destroy` sobre los workspaces abandonados |
+| Presupuesto | Alarma de AWS Budgets sobre el gasto mensual de `project=catasql` |
+
+## Perfiles de instancia (candidatos a validar)
+
+| Stack | Rol | Familia candidata | Compra |
+|---|---|---|---|
+| `bench` | catasqld | Optimizada para almacenamiento con NVMe local (p. ej. `i4i`), variantes x86 y Graviton | On-demand (resultados estables) |
+| `bench` | Generador de carga | Optimizada para cómputo (p. ej. `c7i`) | On-demand |
+| `stress` | catasqld + LazyFS / dm-flakey | Propósito general con EBS + instance store | Spot |
+| `jepsen` | 5 nodos BD + 1 control | Propósito general, un placement group tipo cluster | On-demand |
+| `fuzz` | cargo-fuzz, SQLancer, DST largo | Optimizada para cómputo | Spot |
+| `soak` | catasqld + loadgen, 24 h | Igual que `bench` | On-demand |
+
+Cada reporte registra el tipo de instancia, el ID de la AMI, el kernel, el disco y la latencia de fsync medida (ver [Stress y benchmarks](/es/testing/stress.md)). Nunca se comparan resultados de tipos de instancia distintos.
+
+## Red y seguridad
+
+- Solo subredes privadas. El acceso es por **SSM Session Manager** (sin SSH entrante ni IPs públicas). A S3 se llega por un endpoint VPC.
+- Los security groups solo permiten tráfico entre los nodos de una misma ejecución.
+- Los datos de prueba son sintéticos. Nunca se copian datos de producción a las máquinas de prueba.
+
+## Convenciones de Terraform
+
+- El estado vive en un backend S3 con locking (`use_lockfile = true`). El bucket de estado está versionado y cifrado. Es el único recurso de larga duración, junto con el bucket de artefactos y el reaper.
+- Las versiones del provider y de los módulos se fijan en `versions.tf`.
+- `terraform fmt -check`, `terraform validate` y `tflint` se ejecutan en CI cuando cambia `infra/**`.
+- No hay IDs de cuenta ni regiones fijos en el código: vienen de variables o de `.env`.

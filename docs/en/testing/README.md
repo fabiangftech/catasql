@@ -21,6 +21,8 @@ flowchart BT
     L0 --> L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> L7 --> L8 --> L9 --> L10 --> L11
 ```
 
+> Layers **L7–L9 and macro benchmarks (L11)** run on **ephemeral AWS EC2 machines** created and destroyed by Terraform (`infra/`). See [Infrastructure](/en/infra/) and the [build & test cycle](/en/lifecycle/).
+
 | Layer | Folder | Cadence | Blocks merge? |
 |---|---|---|:---:|
 | L0 Static | CI | Every PR | ✅ |
