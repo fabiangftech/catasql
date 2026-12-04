@@ -27,8 +27,8 @@ repository = "https://github.com/fabiangftech/catasql"
 [workspace.dependencies]
 # Internal crates (folder = one word, package = catasql-<word>).
 # Add an entry here when another crate starts depending on it.
-catasql-core = { path = "crates/core" }
-catasql-storage = { path = "crates/storage" }
+catasql-core = { path = "crates/core", version = "0.1.0" }
+catasql-storage = { path = "crates/storage", version = "0.1.0" }
 
 # External
 thiserror = "2"

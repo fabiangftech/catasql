@@ -9,6 +9,8 @@ yanked = "deny"
 version = 2
 allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.9
+# The allow list anticipates future dependencies; do not warn about unused entries.
+unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"

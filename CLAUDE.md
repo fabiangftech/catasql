@@ -44,7 +44,7 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy, cargo-deny and nextest on Linu
 - **Workspace-wide lints** (`[workspace.lints]`): `unsafe_code = "forbid"` and `clippy::disallowed_methods = "deny"`. Every crate opts in with `[lints] workspace = true`.
 - **`clippy.toml` denies** `Instant::now`, `SystemTime::now` and `thread::sleep`. Time goes through `Env::clock`. The only sanctioned call site is `crates/core/src/env/real.rs`. This keeps deterministic simulation possible (ADR 0008).
 - `SeededRng` is **not** cryptographically secure. Secrets must come from a CSPRNG in `security`.
-- **New crates:** each one is a folder `crates/<word>` with the package name `catasql-<word>`. Add it to `[workspace] members`. Add it to `[workspace.dependencies]` only once another crate depends on it (cargo warns about unused entries).
+- **New crates:** each one is a folder `crates/<word>` with the package name `catasql-<word>`. Add it to `[workspace] members`. Add it to `[workspace.dependencies]`, with both `path` and `version` (cargo-deny rejects wildcard path deps), only once another crate depends on it (cargo warns about unused entries).
 - **Dependency direction:** dependencies point down, and `core` depends on nothing internal (graph in `docs/en/repository/README.md`). `storage` never knows about SQL.
 - **Key encodings must stay memcomparable.** Any change to `codec.rs` needs its property tests (order preservation and round-trip) to keep passing.
 
