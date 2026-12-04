@@ -20,6 +20,10 @@ catasql-transaction.workspace = true
 
 [dev-dependencies]
 catasql-executor.workspace = true
+catasql-protocol.workspace = true
+catasql-security.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync"] }
+tokio-postgres = "0.7"
 sqllogictest = "0.29.1"
 tempfile = "3"
 

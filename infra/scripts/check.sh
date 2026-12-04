@@ -32,6 +32,7 @@ step() {
 
 step fmt cargo fmt --all --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
+step deny bash -c 'cargo install --locked --quiet cargo-deny && cargo deny check'
 step test cargo test --workspace --no-fail-fast
 step crash env CATASQL_CRASH_CYCLES="${CATASQL_CRASH_CYCLES:-30}" CATASQL_SEED="${CATASQL_SEED:-7}" \
   cargo test -p catasql-tests --test crash -- --nocapture

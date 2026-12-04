@@ -41,6 +41,12 @@ impl<E: KvEngine> Database<E> {
         }))
     }
 
+    /// A raw transaction, for components that manage their own catalog rows
+    /// (for example roles in `catasql-security`).
+    pub fn begin(&self) -> Transaction<E> {
+        self.txns.begin()
+    }
+
     pub fn session(self: &Arc<Self>) -> Session<E> {
         Session {
             db: Arc::clone(self),
@@ -77,6 +83,15 @@ impl Output {
     }
 }
 
+/// Transaction state of a session, as reported in PostgreSQL's
+/// `ReadyForQuery` (`I`, `T`, `E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnStatus {
+    Idle,
+    InTransaction,
+    Failed,
+}
+
 enum TxnState<E: KvEngine> {
     Idle,
     Active(Transaction<E>),
@@ -108,26 +123,42 @@ fn failed_txn_error() -> Error {
 }
 
 impl<E: KvEngine> Session<E> {
-    /// `true` inside `BEGIN … COMMIT/ROLLBACK`, including the failed state.
-    pub fn in_transaction(&self) -> bool {
-        !matches!(self.state, TxnState::Idle)
+    pub fn status(&self) -> TxnStatus {
+        match self.state {
+            TxnState::Idle => TxnStatus::Idle,
+            TxnState::Active(_) => TxnStatus::InTransaction,
+            TxnState::Failed => TxnStatus::Failed,
+        }
     }
 
     /// Runs `;`-separated statements and returns one [`Output`] per statement.
     /// Stops at the first error.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Output>> {
+        match self.execute_partial(sql) {
+            (outputs, None) => Ok(outputs),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// Like [`execute`](Self::execute), but also returns the outputs of the
+    /// statements that ran before the error. The wire protocol needs them:
+    /// PostgreSQL reports each completed statement, then the error.
+    pub fn execute_partial(&mut self, sql: &str) -> (Vec<Output>, Option<Error>) {
         let statements = match catasql_parser::parse(sql) {
             Ok(s) => s,
             Err(e) => {
                 self.fail();
-                return Err(e);
+                return (Vec::new(), Some(e));
             }
         };
         let mut outputs = Vec::with_capacity(statements.len());
         for stmt in &statements {
-            outputs.push(self.execute_statement(stmt)?);
+            match self.execute_statement(stmt) {
+                Ok(o) => outputs.push(o),
+                Err(e) => return (outputs, Some(e)),
+            }
         }
-        Ok(outputs)
+        (outputs, None)
     }
 
     /// An error inside an explicit transaction aborts it.

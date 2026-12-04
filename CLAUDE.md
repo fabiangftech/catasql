@@ -28,13 +28,20 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
 - `tests/integration`: MVCC storage test, kill -9 durability test (`tests/crash.rs` drives the `crashwriter` binary), SQL persistence test, and the slt runner (`tests/logic.rs`).
 - `tests/logic/*.slt`: sqllogictest files, run on both `MemoryEngine` and fjall. Match errors by SQLSTATE: `statement error (23505)`. Use `connection <name>` for multi-session tests.
 
-The other crates are documented stubs. The next step (4) is the pgwire server (SCRAM, simple + extended query).
+- Step 4a (wire, simple query) is done:
+  - `crates/security`: roles stored as MVCC rows (`m ‖ "role" ‖ name`) with SCRAM-SHA-256 verifiers (salt, iterations, StoredKey, ServerKey); salts from the OS CSPRNG (`ring`).
+  - `crates/protocol`: pgwire 0.42 (`server-api-ring`) handlers; one executor `Session` per connection in pgwire's session extensions; SQL runs in `spawn_blocking` (commits wait for fsync); errors keep SQLSTATE; `ReadyForQuery` uses the session's real transaction state.
+  - `crates/server` (`catasqld`): flags and env vars matching the Docker contract, bootstrap superuser on first start, graceful SIGTERM. `crates/cli`: `catasql ping`.
+  - `tests/integration/tests/wire.rs`: tokio-postgres (stock driver) over SCRAM.
+
+The other crates are documented stubs. Next: step 4b (extended query with `$n` parameters, `SET`/`SHOW`, `SELECT` without `FROM` such as `SELECT 1`/`version()`, stock pgjdbc/pgx/psycopg), then 4c (`deploy/docker/` image + CI smoke test).
 
 **Known limitations, intentional for now:**
 
 - Isolation is snapshot isolation; SERIALIZABLE arrives in step 6.
 - On fjall, `DeleteRange` is expanded into point deletes.
 - After a failed fsync the manager refuses all further commits until the process restarts.
+- pgwire reports the SCRAM failure as `user ""` (it takes the name from the SCRAM message, which libpq leaves empty).
 - A concurrent duplicate-PK insert fails at commit with `40001` (optimistic), where PostgreSQL would block and report `23505`.
 
 **Sources of truth:**
@@ -56,7 +63,9 @@ cargo test -p catasql-tests --test logic             # SQL logic tests (tests/lo
 CATASQL_CRASH_CYCLES=30 CATASQL_SEED=7 cargo test -p catasql-tests --test crash -- --nocapture   # kill -9 durability
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
-cargo run -p catasql-server                         # catasqld (placeholder binary for now)
+CATASQL_PASSWORD=pencil cargo run -p catasql-server -- --data-dir /tmp/catasql   # catasqld on 127.0.0.1:5432
+psql "postgresql://catasql:pencil@127.0.0.1:5432/catasql"                          # connect with stock psql
+cargo test -p catasql-tests --test wire               # tokio-postgres end-to-end (SCRAM, simple query)
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, cargo-deny and nextest on Linux and macOS.
@@ -122,6 +131,7 @@ These ideas span many docs pages:
   | Rust | `crates/client` | tokio-postgres (reference implementation) |
 
   Cross-language behaviour is kept identical by the shared YAML corpus in `tests/conformance`.
+- **Docker images (ADR 0012).** Multi-arch (amd64/arm64) distroless, non-root image on GHCR (`ghcr.io/fabiangftech/catasql`), built from `deploy/docker/`. It mirrors the `postgres` image contract: port 5432, volume `/var/lib/catasql`, `CATASQL_PASSWORD[_FILE]`; health check `catasql ping`. Lands with step 4, published from `v0.1.0` (`docs/en/deploy/README.md`).
 - **Errors.** Reuse PostgreSQL SQLSTATEs (e.g. `40001` means the client may retry). CataSQL-specific errors use class `CQ` (`docs/en/specification/errors.md`).
 - **Rules.** Compiled to an immutable, content-hashed IR. An alpha-style candidate index selects which rules to evaluate. Rules are deterministic: no wall-clock time, randomness or I/O.
 - **Workflows.** Declarative state machines stored as MVCC rows. One step is one transaction.

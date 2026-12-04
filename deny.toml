@@ -14,6 +14,11 @@ allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.
 confidence-threshold = 0.9
 # The allow list anticipates future dependencies; do not warn about unused entries.
 unused-allowed-license = "allow"
+# Weak copyleft, allowed per crate only (never globally). x509-certificate is
+# used unmodified by pgwire for SCRAM channel binding over TLS.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "x509-certificate" },
+]
 
 [bans]
 multiple-versions = "warn"

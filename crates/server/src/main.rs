@@ -1,9 +1,155 @@
 //! `catasqld`: the CataSQL server binary. It is the only crate that wires
 //! every engine component together.
+//!
+//! Every flag also reads an environment variable, matching the Docker image
+//! contract (`docs/en/deploy/README.md`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use catasql_core::Env;
+use catasql_executor::Database;
+use catasql_protocol::{AuthMode, ServerConfig};
+use catasql_security::{Role, ScramVerifier};
+use catasql_storage::FjallEngine;
+use clap::{Parser, ValueEnum};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Auth {
+    Scram,
+    Trust,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "catasqld", version = catasql_core::VERSION, about = "CataSQL server")]
+struct Args {
+    /// Data directory (created if missing).
+    #[arg(long, env = "CATASQL_DATA_DIR", default_value = "./catasql-data")]
+    data_dir: PathBuf,
+    /// Address to listen on.
+    #[arg(long, env = "CATASQL_LISTEN", default_value = "127.0.0.1:5432")]
+    listen: String,
+    /// Bootstrap superuser, created on first start.
+    #[arg(long, env = "CATASQL_USER", default_value = "catasql")]
+    user: String,
+    /// Name of the database clients connect to.
+    #[arg(long = "db", env = "CATASQL_DB", default_value = "catasql")]
+    database: String,
+    /// Bootstrap superuser password (first start only).
+    #[arg(long, env = "CATASQL_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+    /// Read the bootstrap password from a file; wins over --password.
+    #[arg(long, env = "CATASQL_PASSWORD_FILE")]
+    password_file: Option<PathBuf>,
+    /// Client authentication. `trust` is for local development only.
+    #[arg(long, env = "CATASQL_AUTH", value_enum, default_value = "scram")]
+    auth: Auth,
+}
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("catasqld: {msg}");
+    std::process::exit(1);
+}
+
+fn bootstrap_password(args: &Args) -> Option<String> {
+    if let Some(path) = &args.password_file {
+        let raw = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| fail(format!("cannot read {}: {e}", path.display())));
+        return Some(raw.trim_end_matches(['\n', '\r']).to_owned());
+    }
+    args.password.clone()
+}
+
+/// Creates the superuser on first start. Later starts ignore the password.
+fn bootstrap(db: &Database<FjallEngine>, args: &Args) {
+    let mut txn = db.begin();
+    let has_roles = catasql_security::has_roles(&txn).unwrap_or_else(|e| fail(e));
+    let password = bootstrap_password(args);
+    if has_roles {
+        if password.is_some() {
+            eprintln!("catasqld: roles already exist; the bootstrap password is ignored");
+        }
+        return;
+    }
+    let password = match (password, args.auth) {
+        (Some(p), _) if !p.is_empty() => p,
+        (_, Auth::Trust) => return,
+        _ => fail(
+            "no role exists yet: set CATASQL_PASSWORD (or CATASQL_PASSWORD_FILE) for the first start, \
+             or use --auth trust for local development",
+        ),
+    };
+    let role = Role {
+        name: args.user.clone(),
+        superuser: true,
+        can_login: true,
+        password: Some(ScramVerifier::new(&password).unwrap_or_else(|e| fail(e))),
+    };
+    catasql_security::create_role(&mut txn, &role).unwrap_or_else(|e| fail(e));
+    txn.commit().unwrap_or_else(|e| fail(e));
+    eprintln!("catasqld: created superuser \"{}\"", args.user);
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .unwrap_or_else(|e| fail(format!("cannot install SIGTERM handler: {e}")));
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
 
 fn main() {
-    println!(
-        "catasqld {} (v0.1 in progress: storage and transaction layers first)",
-        catasql_core::VERSION
-    );
+    let args = Args::parse();
+    std::fs::create_dir_all(&args.data_dir)
+        .unwrap_or_else(|e| fail(format!("cannot create {}: {e}", args.data_dir.display())));
+    let engine = FjallEngine::open(&args.data_dir).unwrap_or_else(|e| fail(e));
+    let db = Database::open(Arc::new(engine), Env::real()).unwrap_or_else(|e| fail(e));
+    bootstrap(&db, &args);
+
+    let config = ServerConfig {
+        database: args.database.clone(),
+        auth: match args.auth {
+            Auth::Scram => AuthMode::Scram,
+            Auth::Trust => AuthMode::Trust,
+        },
+    };
+    if matches!(config.auth, AuthMode::Trust) {
+        eprintln!("catasqld: WARNING: --auth trust accepts any client without a password");
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("catasql-io")
+        .build()
+        .unwrap_or_else(|e| fail(e));
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(&args.listen)
+            .await
+            .unwrap_or_else(|e| fail(format!("cannot listen on {}: {e}", args.listen)));
+        eprintln!(
+            "catasqld {} listening on {} (data: {}, database: {})",
+            catasql_core::VERSION,
+            args.listen,
+            args.data_dir.display(),
+            args.database
+        );
+        catasql_protocol::serve(listener, Arc::clone(&db), config, shutdown_signal())
+            .await
+            .unwrap_or_else(|e| fail(e));
+        eprintln!("catasqld: shutting down");
+    });
+    // Give in-flight statements a moment to finish, then stop the commit
+    // sequencer (dropping the last Database handle drains and joins it).
+    runtime.shutdown_timeout(Duration::from_secs(10));
+    drop(db);
+    eprintln!("catasqld: stopped");
 }

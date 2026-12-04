@@ -34,6 +34,8 @@ catasql-catalog = { path = "crates/catalog", version = "0.1.0" }
 catasql-parser = { path = "crates/parser", version = "0.1.0" }
 catasql-planner = { path = "crates/planner", version = "0.1.0" }
 catasql-executor = { path = "crates/executor", version = "0.1.0" }
+catasql-security = { path = "crates/security", version = "0.1.0" }
+catasql-protocol = { path = "crates/protocol", version = "0.1.0" }
 
 # External
 thiserror = "2"
@@ -46,6 +48,13 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 disallowed_methods = "deny"
+
+# Keep target/ small: line tables for our code, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 debug = "line-tables-only"

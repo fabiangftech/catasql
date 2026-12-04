@@ -7,5 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+catasql-core.workspace = true
+catasql-storage.workspace = true
+catasql-transaction.workspace = true
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+ring = "0.17"
+serde = { version = "1.0.229", features = ["derive"] }
+stringprep = "0.1"
+
 [lints]
 workspace = true
