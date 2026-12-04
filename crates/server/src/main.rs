@@ -62,6 +62,7 @@ fn bootstrap_password(args: &Args) -> Option<String> {
 }
 
 /// Creates the superuser on first start. Later starts ignore the password.
+/// In trust mode it may have no password (it can only log in over trust).
 fn bootstrap(db: &Database<FjallEngine>, args: &Args) {
     let mut txn = db.begin();
     let has_roles = catasql_security::has_roles(&txn).unwrap_or_else(|e| fail(e));
@@ -73,18 +74,20 @@ fn bootstrap(db: &Database<FjallEngine>, args: &Args) {
         return;
     }
     let password = match (password, args.auth) {
-        (Some(p), _) if !p.is_empty() => p,
-        (_, Auth::Trust) => return,
+        (Some(p), _) if !p.is_empty() => Some(p),
+        (_, Auth::Trust) => None,
         _ => fail(
             "no role exists yet: set CATASQL_PASSWORD (or CATASQL_PASSWORD_FILE) for the first start, \
              or use --auth trust for local development",
         ),
     };
+    let password = password.map(|p| ScramVerifier::new(&p).unwrap_or_else(|e| fail(e)));
     let role = Role {
-        name: args.user.clone(),
         superuser: true,
         can_login: true,
-        password: Some(ScramVerifier::new(&password).unwrap_or_else(|e| fail(e))),
+        create_role: true,
+        password,
+        ..Role::new(args.user.clone())
     };
     catasql_security::create_role(&mut txn, &role).unwrap_or_else(|e| fail(e));
     txn.commit().unwrap_or_else(|e| fail(e));

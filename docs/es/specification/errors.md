@@ -18,7 +18,12 @@ Los códigos estándar de PostgreSQL se reutilizan siempre que el significado co
 | `25006` | read_only_sql_transaction | Escritura dentro de `READ ONLY`, o sobre un objeto `SET READ ONLY` |
 | `40001` | serialization_failure | Conflicto OCC. **El cliente puede reintentar.** |
 | `40P01` | deadlock_detected | Ciclos de locks explícitos |
+| `28000` / `28P01` | invalid_authorization_specification / invalid_password | Login: rol desconocido o `NOLOGIN` (modo trust), SCRAM fallido |
+| `0LP01` | invalid_grant_operation | Ciclo de membresías; privilegio que no aplica al objeto |
+| `2BP01` | dependent_objects_still_exist | `DROP ROLE` de un rol que es dueño de objetos o tiene privilegios |
 | `42501` | insufficient_privilege | Autorización |
+| `42939` | reserved_name | `CREATE ROLE public`, `none` o `pg_*` |
+| `55006` | object_in_use | `DROP ROLE` del usuario actual o de sesión |
 | `42601` | syntax_error | Parser |
 | `42P01` / `42703` | undefined_table / undefined_column | Binder |
 | `53000` / `53200` | insufficient_resources / out_of_memory | Grupos de recursos |

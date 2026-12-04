@@ -33,10 +33,10 @@ async fn start() -> Server {
     catasql_security::create_role(
         &mut txn,
         &Role {
-            name: "alice".into(),
             superuser: true,
             can_login: true,
             password: Some(ScramVerifier::new("s3cret").unwrap()),
+            ..Role::new("alice")
         },
     )
     .unwrap();

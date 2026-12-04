@@ -73,7 +73,15 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `executor/src/query.rs`: materializing executor (`Runner`).
   - Tests: `tests/logic/{joins,aggregates,order,explain,joinmethods}.slt`; a wire test for typed aggregates, parameters in joins/`LIMIT` and `EXPLAIN`.
 
-The other crates are documented stubs. Next: step 8 (roles + `GRANT`), then step 9 (pgbench + go-tpc baseline on AWS).
+- Step 8 (roles + `GRANT`) is done (design: "Today (v0.1 step 8)" in `docs/en/architecture/security.md`):
+  - `security`: `Role` has `create_role`, `inherit` and `member_of` (membership lives in the member's row). `Principal::load` computes the INHERIT closure per statement; `Principal::internal` is the embedded superuser. `ScramVerifier::parse`/`to_text` handle PostgreSQL's `SCRAM-SHA-256$…` form.
+  - `catalog`: `TableDef` has `owner` and `acl` (`catalog::acl`: privilege bit flags, `PUBLIC` = grantee `"public"`). Schema `public` is a `SchemaDef` row, absent until its privileges change (default: `USAGE` for PUBLIC, `CREATE` for superusers only).
+  - `executor/src/auth.rs`: `Identity` (authenticated / session / current user, `trusted` for embedded sessions), role DDL, `GRANT`/`REVOKE`, `ALTER TABLE … OWNER TO`, `SET ROLE`/`SET SESSION AUTHORIZATION`, and `check_plan` (runs after planning, before execution).
+  - `Database::session()` is the embedded superuser `catasql` (no role row); the wire uses `Database::session_as(user, db)`. Trust mode checks the role exists and has `LOGIN`; `catasqld` bootstraps the superuser in trust mode too (no password).
+  - `parser`: `CREATE USER` is pre-dispatched to `CREATE ROLE … LOGIN` (sqlparser parses it with Snowflake's grammar).
+  - Tests: `tests/logic/{roles,privileges}.slt` (sessions switch with `SET SESSION AUTHORIZATION`; in slt a `connection` line applies to the next record only), `tests/integration/tests/roles.rs` (logins, grants and revokes over the wire, trust mode).
+
+The other crates are documented stubs. Next: step 9 (pgbench + go-tpc baseline on AWS).
 
 **Known limitations, intentional for now:**
 
@@ -87,6 +95,7 @@ The other crates are documented stubs. Next: step 8 (roles + `GRANT`), then step
 - pgwire reports the SCRAM failure as `user ""` (it takes the name from the SCRAM message, which libpq leaves empty).
 - Extended query ignores `max_rows` (no `PortalSuspended`); no `CancelRequest` or TLS yet.
 - A concurrent duplicate-PK insert fails at commit with `40001` (optimistic), where PostgreSQL would block and report `23505`.
+- Authorization: `CREATEROLE` manages every non-superuser role (PostgreSQL ≤ 15 rules); no grant options, `ADMIN OPTION` or column privileges; `SET ROLE` is not undone by `ROLLBACK`; no `pg_roles`/`pg_class`, so psql's `\du`/`\dp` fail. Data directories from before step 8 cannot be read (`Role` and `TableDef` changed).
 
 **Sources of truth:**
 

@@ -107,7 +107,8 @@ fn first_words(stmt: &Statement) -> String {
 }
 
 /// PostgreSQL folds unquoted identifiers to lower case.
-pub(crate) fn ident(i: &Ident) -> String {
+/// An identifier as PostgreSQL folds it: lowercase unless quoted.
+pub fn ident(i: &Ident) -> String {
     if i.quote_style.is_some() {
         i.value.clone()
     } else {
@@ -116,7 +117,7 @@ pub(crate) fn ident(i: &Ident) -> String {
 }
 
 /// `name` or `public.name`.
-pub(crate) fn object_name(name: &ObjectName) -> Result<String> {
+pub fn object_name(name: &ObjectName) -> Result<String> {
     let parts: Vec<&Ident> = name
         .0
         .iter()

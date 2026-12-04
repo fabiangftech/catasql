@@ -18,7 +18,12 @@ Standard PostgreSQL codes are reused whenever the meaning matches, so drivers, O
 | `25006` | read_only_sql_transaction | Write inside `READ ONLY`, or on a `SET READ ONLY` object |
 | `40001` | serialization_failure | OCC conflict. **The client may retry.** |
 | `40P01` | deadlock_detected | Explicit-lock cycles |
+| `28000` / `28P01` | invalid_authorization_specification / invalid_password | Login: unknown or `NOLOGIN` role (trust mode), failed SCRAM |
+| `0LP01` | invalid_grant_operation | Role membership cycle; privilege that does not apply to the object |
+| `2BP01` | dependent_objects_still_exist | `DROP ROLE` of a role that owns objects or holds privileges |
 | `42501` | insufficient_privilege | Authorization |
+| `42939` | reserved_name | `CREATE ROLE public`, `none` or `pg_*` |
+| `55006` | object_in_use | `DROP ROLE` of the current or session user |
 | `42601` | syntax_error | Parser |
 | `42P01` / `42703` | undefined_table / undefined_column | Binder |
 | `53000` / `53200` | insufficient_resources / out_of_memory | Resource groups |

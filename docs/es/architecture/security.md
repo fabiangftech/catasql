@@ -36,6 +36,50 @@ flowchart LR
 
 **Los topics no pueden usarse para eludir los permisos de las tablas.** Los topics CDC heredan los privilegios SELECT y las políticas RLS de la tabla de origen, que se evalúan contra el principal del suscriptor.
 
+## Hoy (v0.1 paso 8)
+
+Lo que funciona ahora, con la semántica de PostgreSQL salvo donde se indica. Código: `crates/security` (roles, membresías) y `crates/executor/src/auth.rs` (sentencias y verificaciones).
+
+**Roles.** `CREATE ROLE`/`CREATE USER` (`USER` implica `LOGIN`), `ALTER ROLE`/`ALTER USER`, `ALTER ROLE … RENAME TO`, `DROP ROLE [IF EXISTS]`. Atributos: `LOGIN`, `SUPERUSER`, `CREATEROLE`, `INHERIT`, `PASSWORD` (también `PASSWORD NULL`, y un verificador en el formato de texto `SCRAM-SHA-256$…` de PostgreSQL, que es lo que envía `\password` de psql). Los roles son filas MVCC, así que el DDL de roles es transaccional.
+
+**Login.** El rol debe existir y tener `LOGIN`. Con SCRAM, un rol inexistente, un rol `NOLOGIN` y una contraseña incorrecta reciben el mismo `28P01`, así que la respuesta no revela qué roles existen. En modo trust (solo desarrollo) el rol igual debe existir y tener `LOGIN` (`28000`).
+
+**Membresía.** `GRANT rol TO rol`, `REVOKE rol FROM rol`; los ciclos se rechazan (`0LP01`). Un rol con `INHERIT` (el valor por defecto) tiene los privilegios de todos los roles a los que pertenece, de forma transitiva; un rol `NOINHERIT` debe hacer `SET ROLE` para usarlos.
+
+**Dueños y privilegios.**
+
+| Objeto | Privilegios | Por defecto |
+|---|---|---|
+| Tabla | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, `ALL` | El dueño (el rol que la creó) los tiene todos; nadie más tiene ninguno |
+| Esquema `public` | `USAGE`, `CREATE` | `USAGE` para `PUBLIC`; `CREATE` solo para superusuarios (PostgreSQL 15+) |
+
+- `GRANT … ON [TABLE] t, … | ALL TABLES IN SCHEMA public | SCHEMA public TO rol | PUBLIC`, y `REVOKE … FROM`. Solo el dueño (o un miembro del rol dueño) y los superusuarios pueden otorgar sobre una tabla; sobre el esquema, solo los superusuarios.
+- `ALTER TABLE t OWNER TO rol`. Borrar o indexar una tabla requiere ser su dueño.
+
+**Qué necesita cada sentencia.** Los superusuarios se saltan todas las verificaciones.
+
+| Sentencia | Necesita |
+|---|---|
+| `SELECT`, `EXPLAIN [ANALYZE]` | `SELECT` en cada tabla que lee |
+| `INSERT` | `INSERT` |
+| `UPDATE` | `UPDATE`, y además `SELECT` si `WHERE` o `SET` leen una columna |
+| `DELETE` | `DELETE`, y además `SELECT` si `WHERE` lee una columna |
+| `CREATE TABLE` | `CREATE` en el esquema `public` |
+| `CREATE INDEX`, `DROP TABLE`, `DROP INDEX`, `GRANT` sobre una tabla | Ser el dueño |
+| Cualquier sentencia que nombre una tabla | `USAGE` en el esquema `public` |
+
+Los privilegios se leen del snapshot de cada sentencia, así que un `GRANT` o `REVOKE` aplica a todas las conexiones abiertas desde su siguiente sentencia.
+
+**Identidad.** `SET ROLE r` / `RESET ROLE` (el usuario de sesión debe ser miembro de `r`), `SET SESSION AUTHORIZATION` (solo si el rol que inició sesión es superusuario), `current_user`, `current_role`, `session_user`, `SHOW role`, `SHOW is_superuser`. `DISCARD ALL` restablece la autorización de sesión.
+
+**Diferencias con PostgreSQL:**
+
+- `CREATEROLE` administra todos los roles que no son superusuarios, como en PostgreSQL 15 y anteriores (la 16 además exige `ADMIN OPTION` sobre el rol).
+- No hay opciones de otorgamiento (`WITH GRANT OPTION`), ni `WITH ADMIN OPTION`, ni privilegios por columna, ni `CONNECT`/`TEMPORARY` sobre la base de datos: `0A000`.
+- `ROLLBACK` no deshace `SET ROLE` ni `SET SESSION AUTHORIZATION` (como todo `SET` en CataSQL por ahora), y `SET LOCAL ROLE` no está soportado.
+- Todavía no hay catálogo `pg_roles`/`pg_class`, así que `\du` y `\dp` de psql no funcionan.
+- Las sesiones embebidas (`Database::session()`) corren como un superusuario interno llamado `catasql` que no tiene fila de rol, como el modo monousuario de PostgreSQL.
+
 ## Las reglas y los workflows se ejecutan como…
 
 | Ejecutor | Principal |

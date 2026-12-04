@@ -14,7 +14,7 @@ Cada fila asocia un grupo de funcionalidades del [RFC 0001](/rfcs/0001-feature-s
 | 6 | Índices | `CREATE [UNIQUE] INDEX … [WHERE] [USING]` | storage, planner | v0.1 (GIN/BRIN/HNSW después) |
 | 7 | Vistas y materialización incremental | `CREATE MATERIALIZED VIEW … WITH (refresh='incremental')` | planner, events | v0.1 vistas, v0.7 incremental |
 
-**Hoy (v0.1 paso 7):**
+**Hoy (v0.1 paso 8):**
 
 - **Tablas:** `CREATE TABLE` con `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK` y `DEFAULT`.
 - **Índices:** `CREATE [UNIQUE] INDEX` (B-tree; todavía sin `WHERE`, `DESC` ni claves con expresiones), `DROP TABLE` y `DROP INDEX`.
@@ -25,6 +25,7 @@ Cada fila asocia un grupo de funcionalidades del [RFC 0001](/rfcs/0001-feature-s
   - `DISTINCT`, `ORDER BY` (`NULLS FIRST/LAST`), `LIMIT`/`OFFSET`/`FETCH FIRST`;
   - expresiones escalares: aritmética, `||`, comparaciones, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IN (…)`, `BETWEEN`, `COALESCE`, casts.
 - **`EXPLAIN [ANALYZE]`** con el formato de texto de PostgreSQL. → [Procesamiento de consultas](/es/architecture/query.md)
+- **Roles y privilegios:** `CREATE`/`ALTER`/`DROP ROLE` y `USER`, membresía de roles, `GRANT`/`REVOKE` sobre tablas y el esquema `public`, dueños de tablas, `SET ROLE`, `SET SESSION AUTHORIZATION`. → [Seguridad](/es/architecture/security.md)
 
 Las foreign keys, `RETURNING`, `ON CONFLICT`, las subconsultas, `WITH`, las operaciones de conjuntos y las funciones de ventana aún no están soportadas (`0A000`).
 

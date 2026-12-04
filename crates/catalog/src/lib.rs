@@ -8,6 +8,8 @@
 //! - `m ‖ "table" ‖ name` → postcard-encoded [`TableDef`] (with its indexes)
 //! - `m ‖ "index" ‖ name` → name of the table that owns the index
 //! - `m ‖ "next_table_id"` → `u32`, big-endian: the next table or index id
+//! - `m ‖ "schema" ‖ name` → postcard-encoded [`SchemaDef`] (only `public`
+//!   exists; the row is written the first time its privileges change)
 //!
 //! Tables and indexes share one namespace, as relations do in PostgreSQL.
 //! Two concurrent DDL statements both update `next_table_id`, so the second
@@ -18,6 +20,7 @@
 //! changes it before they commit. DDL that copies data (`CREATE INDEX`
 //! backfill) validates the table's whole row range the same way.
 
+pub mod acl;
 mod table;
 mod types;
 
@@ -26,6 +29,8 @@ use catasql_storage::codec::{KeyWriter, tag};
 use catasql_storage::{Keyspace, KvEngine};
 use catasql_transaction::Transaction;
 
+pub use acl::{AclItem, Privileges};
+use serde::{Deserialize, Serialize};
 pub use table::{CheckConstraint, Column, IndexDef, TableDef};
 pub use types::{DataType, Value};
 
@@ -44,6 +49,18 @@ fn index_key(name: &str) -> Vec<u8> {
     w.finish()
 }
 
+fn table_prefix() -> Vec<u8> {
+    let mut w = KeyWriter::with_tag(tag::META);
+    w.str("table");
+    w.finish()
+}
+
+fn schema_key(name: &str) -> Vec<u8> {
+    let mut w = KeyWriter::with_tag(tag::META);
+    w.str("schema").str(name);
+    w.finish()
+}
+
 fn next_table_id_key() -> Vec<u8> {
     let mut w = KeyWriter::with_tag(tag::META);
     w.str("next_table_id");
@@ -53,11 +70,61 @@ fn next_table_id_key() -> Vec<u8> {
 /// Looks up a table by its (already case-folded) name.
 pub fn get_table<E: KvEngine>(txn: &Transaction<E>, name: &str) -> Result<Option<TableDef>> {
     txn.get(Keyspace::Meta, &table_key(name))?
-        .map(|raw| {
-            postcard::from_bytes(&raw)
-                .map_err(|e| Error::corrupted(format!("catalog entry for {name:?}: {e}")))
-        })
+        .map(|raw| decode_table(&raw))
         .transpose()
+}
+
+fn decode_table(raw: &[u8]) -> Result<TableDef> {
+    postcard::from_bytes(raw).map_err(|e| Error::corrupted(format!("catalog table entry: {e}")))
+}
+
+/// Every table, in name order.
+pub fn list_tables<E: KvEngine>(txn: &Transaction<E>) -> Result<Vec<TableDef>> {
+    txn.scan_prefix(Keyspace::Meta, &table_prefix())?
+        .into_iter()
+        .map(|(_, raw)| decode_table(&raw))
+        .collect()
+}
+
+/// Writes back a changed definition (owner or privileges).
+pub fn update_table<E: KvEngine>(txn: &mut Transaction<E>, def: &TableDef) -> Result<()> {
+    store_table(txn, def)
+}
+
+/// A schema: only `public` exists in v0.1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaDef {
+    pub name: String,
+    /// Empty: owned by the database owner, so only superusers manage it
+    /// (PostgreSQL's `pg_database_owner`).
+    pub owner: String,
+    pub acl: Vec<AclItem>,
+}
+
+/// The only schema there is.
+pub const PUBLIC_SCHEMA: &str = "public";
+
+/// The `public` schema. Until its privileges change it has PostgreSQL 15+
+/// defaults: `USAGE` for `PUBLIC`, and `CREATE` only for superusers.
+pub fn get_schema<E: KvEngine>(txn: &Transaction<E>) -> Result<SchemaDef> {
+    match txn.get(Keyspace::Meta, &schema_key(PUBLIC_SCHEMA))? {
+        Some(raw) => postcard::from_bytes(&raw)
+            .map_err(|e| Error::corrupted(format!("catalog schema entry: {e}"))),
+        None => Ok(SchemaDef {
+            name: PUBLIC_SCHEMA.to_owned(),
+            owner: String::new(),
+            acl: vec![AclItem {
+                grantee: acl::PUBLIC.to_owned(),
+                privileges: acl::USAGE,
+            }],
+        }),
+    }
+}
+
+pub fn update_schema<E: KvEngine>(txn: &mut Transaction<E>, def: &SchemaDef) -> Result<()> {
+    let encoded = postcard::to_stdvec(def).map_err(|e| Error::internal(e.to_string()))?;
+    txn.put(Keyspace::Meta, schema_key(&def.name), encoded);
+    Ok(())
 }
 
 /// What `CREATE TABLE` asks for. Constraint names are already resolved.
@@ -122,15 +189,20 @@ fn store_table<E: KvEngine>(txn: &mut Transaction<E>, def: &TableDef) -> Result<
     Ok(())
 }
 
-/// Creates a table with its `UNIQUE` indexes. The new table is empty, so no
-/// backfill is needed.
-pub fn create_table<E: KvEngine>(txn: &mut Transaction<E>, spec: TableSpec) -> Result<TableDef> {
+/// Creates a table, owned by `owner`, with its `UNIQUE` indexes. The new
+/// table is empty, so no backfill is needed.
+pub fn create_table<E: KvEngine>(
+    txn: &mut Transaction<E>,
+    spec: TableSpec,
+    owner: &str,
+) -> Result<TableDef> {
     if relation_exists(txn, &spec.name)? {
         return Err(already_exists(&spec.name));
     }
     let id = allocate_id(txn)?;
     let mut def = TableDef::new(id, spec.name, spec.columns, spec.primary_key)?;
     def.checks = spec.checks;
+    def.owner = owner.to_owned();
     for (name, columns) in spec.uniques {
         if relation_exists(txn, &name)? || def.index(&name).is_some() || name == def.name {
             return Err(already_exists(&name));
@@ -264,7 +336,7 @@ mod tests {
         let mgr = TxnManager::open(Arc::new(MemoryEngine::new()), env).unwrap();
 
         let mut t = mgr.begin();
-        create_table(&mut t, spec("items")).unwrap();
+        create_table(&mut t, spec("items"), "owner").unwrap();
         assert!(
             get_table(&t, "items").unwrap().is_some(),
             "visible to itself"
@@ -273,14 +345,14 @@ mod tests {
         assert!(get_table(&mgr.begin(), "items").unwrap().is_none());
 
         let mut t = mgr.begin();
-        let a = create_table(&mut t, spec("a")).unwrap();
-        let b = create_table(&mut t, spec("b")).unwrap();
+        let a = create_table(&mut t, spec("a"), "owner").unwrap();
+        let b = create_table(&mut t, spec("b"), "owner").unwrap();
         t.commit().unwrap();
         assert_eq!((a.id, b.id), (FIRST_TABLE_ID, FIRST_TABLE_ID + 1));
         assert_eq!(get_table(&mgr.begin(), "b").unwrap(), Some(b));
 
         let mut t = mgr.begin();
-        let err = create_table(&mut t, spec("a")).unwrap_err();
+        let err = create_table(&mut t, spec("a"), "owner").unwrap_err();
         assert_eq!(err.state, SqlState::DUPLICATE_TABLE);
     }
 
@@ -291,7 +363,7 @@ mod tests {
         let mut t = mgr.begin();
         let mut s = spec("items");
         s.uniques.push(("items_name_key".into(), vec![1]));
-        let def = create_table(&mut t, s).unwrap();
+        let def = create_table(&mut t, s, "owner").unwrap();
         assert_eq!(def.indexes[0].id, def.id + 1);
         assert_eq!(
             index_owner(&t, "items_name_key").unwrap().as_deref(),
@@ -302,7 +374,7 @@ mod tests {
         assert!(!idx.unique);
         let err = create_index(&mut t, "items", "items", vec![1], false).unwrap_err();
         assert_eq!(err.state, SqlState::DUPLICATE_TABLE);
-        let err = create_table(&mut t, spec("by_name")).unwrap_err();
+        let err = create_table(&mut t, spec("by_name"), "owner").unwrap_err();
         assert_eq!(err.state, SqlState::DUPLICATE_TABLE);
 
         // A constraint's index goes only with its table.

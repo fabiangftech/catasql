@@ -26,6 +26,7 @@ use catasql_catalog::{DataType, IndexDef, TableDef, TableSpec, Value};
 use catasql_core::Result;
 use catasql_parser::ast::Statement;
 
+pub use bind::{ident, object_name};
 pub use explain::explain;
 pub use expr::{ArithOp, CmpOp, EvalContext, Expr, NoSession, SessionFn, compare};
 pub use node::{AggFunc, Aggregate, JoinKind, Node, SortKey};

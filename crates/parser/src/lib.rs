@@ -8,14 +8,47 @@
 
 use catasql_core::{Error, Result, SqlState};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::Token;
 
 pub use sqlparser::ast;
 
 /// Parses one or more `;`-separated statements. Errors use SQLSTATE `42601`.
+///
+/// `CREATE USER` is parsed as PostgreSQL defines it: `CREATE ROLE` with
+/// `LOGIN` by default. (sqlparser parses it with Snowflake's grammar.)
 pub fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
-    Parser::parse_sql(&PostgreSqlDialect {}, sql)
-        .map_err(|e| Error::new(SqlState::SYNTAX_ERROR, e.to_string()))
+    statements(sql).map_err(|e| Error::new(SqlState::SYNTAX_ERROR, e.to_string()))
+}
+
+/// [`Parser::parse_statements`] with the `CREATE USER` pre-dispatch.
+fn statements(sql: &str) -> std::result::Result<Vec<ast::Statement>, ParserError> {
+    let dialect = PostgreSqlDialect {};
+    let mut parser = Parser::new(&dialect).try_with_sql(sql)?;
+    let mut out = Vec::new();
+    let mut expecting_delimiter = false;
+    loop {
+        while parser.consume_token(&Token::SemiColon) {
+            expecting_delimiter = false;
+        }
+        let next = parser.peek_token();
+        if next.token == Token::EOF {
+            return Ok(out);
+        }
+        if expecting_delimiter {
+            return parser.expected("end of statement", next);
+        }
+        let statement = if parser.parse_keywords(&[Keyword::CREATE, Keyword::USER]) {
+            let mut role = parser.parse_create_role(ast::RoleKeyword::Role)?;
+            role.login.get_or_insert(true);
+            ast::Statement::CreateRole(role)
+        } else {
+            parser.parse_statement()?
+        };
+        out.push(statement);
+        expecting_delimiter = true;
+    }
 }
 
 /// Parses a single expression, as stored in the catalog for `CHECK` and
@@ -40,6 +73,20 @@ mod tests {
     fn parses_many_and_reports_syntax_errors() {
         assert_eq!(parse("SELECT 1; SELECT 2").unwrap().len(), 2);
         assert_eq!(parse("SELEC 1").unwrap_err().state, SqlState::SYNTAX_ERROR);
+        assert_eq!(parse(";;SELECT 1;").unwrap().len(), 1);
+        assert!(parse("SELECT 1 SELECT 2").is_err());
+    }
+
+    #[test]
+    fn create_user_is_a_login_role() {
+        let login = |sql: &str| match parse(sql).unwrap().remove(0) {
+            ast::Statement::CreateRole(r) => r.login,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(login("CREATE USER bob WITH PASSWORD 'x'"), Some(true));
+        assert_eq!(login("create user bob nologin"), Some(false));
+        assert_eq!(login("CREATE ROLE bob"), None);
+        assert_eq!(parse("CREATE USER a; CREATE USER b").unwrap().len(), 2);
     }
 
     #[test]

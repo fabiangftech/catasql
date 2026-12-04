@@ -271,6 +271,7 @@ dependencies = [
  "catasql-core",
  "catasql-parser",
  "catasql-planner",
+ "catasql-security",
  "catasql-storage",
  "catasql-transaction",
 ]
@@ -310,6 +311,7 @@ dependencies = [
 name = "catasql-security"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "catasql-core",
  "catasql-storage",
  "catasql-transaction",

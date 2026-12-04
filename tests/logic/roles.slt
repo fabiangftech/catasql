@@ -1,0 +1,378 @@
+# Roles, membership and SET ROLE (v0.1 step 8).
+#
+# Embedded sessions start as `catasql`, a built-in superuser with no role
+# row; SET SESSION AUTHORIZATION switches to a catalog role. (A
+# `connection` line applies to the record right after it only.)
+
+query TT
+SELECT current_user, session_user
+----
+catasql catasql
+
+query T
+SHOW role
+----
+none
+
+# ------------------------------------------------------------ CREATE / ALTER / DROP
+statement ok
+CREATE ROLE readers
+
+statement ok
+CREATE ROLE writers NOLOGIN
+
+statement ok
+CREATE USER alice WITH PASSWORD 'pencil'
+
+statement ok
+CREATE ROLE manager LOGIN CREATEROLE
+
+statement error (42710)
+CREATE ROLE readers
+
+statement error (42939)
+CREATE ROLE public
+
+statement error (42939)
+CREATE ROLE pg_monitor
+
+statement error (42939)
+CREATE ROLE none
+
+statement error (0A000)
+CREATE ROLE dba CREATEDB
+
+statement error (0A000)
+CREATE ROLE temp VALID UNTIL '2030-01-01'
+
+statement ok
+ALTER ROLE alice WITH NOLOGIN
+
+statement ok
+ALTER USER alice LOGIN PASSWORD NULL
+
+statement error (42704)
+ALTER ROLE nobody LOGIN
+
+statement error (42704)
+DROP ROLE nobody
+
+statement ok
+DROP ROLE IF EXISTS nobody
+
+# A SCRAM verifier in PostgreSQL's text form is stored as is (psql's \password).
+statement ok
+ALTER ROLE alice PASSWORD 'SCRAM-SHA-256$4096:AAAAAAAAAAAAAAAAAAAAAA==$hFXzP3Prd4Cfa5vTVQyY1rr2NM+3vTNwAg6xWwHQlBg=:Hu8YmvyvsAHq7hO/KCpKb02lbb1kPxPeMXqYPENJBRY='
+
+statement error (22023)
+ALTER ROLE alice PASSWORD 'SCRAM-SHA-256$4096:bad'
+
+statement error (0A000)
+ALTER ROLE alice PASSWORD 'md5a3556571e93b0d20722ba62be61e8c2d'
+
+# ------------------------------------------------------------ membership
+statement ok
+CREATE TABLE books (id INT PRIMARY KEY, title TEXT)
+
+statement ok
+INSERT INTO books VALUES (1, 'Dune')
+
+statement ok
+GRANT SELECT ON books TO readers
+
+statement ok
+GRANT INSERT ON books TO writers
+
+statement ok
+GRANT readers TO alice
+
+statement ok
+GRANT writers TO readers
+
+# Granting twice is a no-op.
+statement ok
+GRANT readers TO alice
+
+# Cycles are refused.
+statement error (0LP01)
+GRANT alice TO writers
+
+statement error (0LP01)
+GRANT readers TO readers
+
+statement error (42704)
+GRANT readers TO nobody
+
+connection alice
+statement ok
+SET SESSION AUTHORIZATION alice
+
+# alice inherits from readers, and readers from writers.
+connection alice
+query T
+SELECT title FROM books
+----
+Dune
+
+connection alice
+statement ok
+INSERT INTO books VALUES (2, 'Emma')
+
+# NOINHERIT: alice keeps the membership, but not the privileges...
+connection admin
+statement ok
+ALTER ROLE alice NOINHERIT
+
+connection alice
+statement error (42501)
+SELECT title FROM books
+
+# ...until she switches to the role with SET ROLE.
+connection alice
+statement ok
+SET ROLE readers
+
+connection alice
+query TT
+SELECT current_user, session_user
+----
+readers alice
+
+connection alice
+query T
+SHOW role
+----
+readers
+
+connection alice
+query T
+SELECT title FROM books WHERE id = 2
+----
+Emma
+
+connection alice
+statement ok
+RESET ROLE
+
+connection alice
+query T
+SELECT current_user
+----
+alice
+
+connection alice
+statement error (42501)
+SET ROLE manager
+
+connection alice
+statement error (42704)
+SET ROLE nobody
+
+connection alice
+statement ok
+SET ROLE NONE
+
+# SET SESSION AUTHORIZATION depends on who logged in (here the built-in
+# superuser), so it is tested over the wire (tests/integration/tests/wire.rs).
+
+connection admin
+statement ok
+ALTER ROLE alice INHERIT
+
+connection admin
+statement ok
+REVOKE readers FROM alice
+
+connection alice
+statement error (42501)
+SELECT title FROM books
+
+# ------------------------------------------------------------ CREATEROLE
+connection manager
+statement ok
+SET SESSION AUTHORIZATION manager
+
+connection manager
+statement ok
+CREATE ROLE intern
+
+connection manager
+statement ok
+GRANT readers TO intern
+
+connection manager
+statement ok
+ALTER ROLE intern LOGIN
+
+connection manager
+statement error (42501)
+CREATE ROLE boss SUPERUSER
+
+connection manager
+statement error (42501)
+ALTER ROLE manager SUPERUSER
+
+connection manager
+statement ok
+DROP ROLE intern
+
+# Without CREATEROLE.
+connection alice
+statement error (42501)
+CREATE ROLE helper
+
+connection alice
+statement error (42501)
+DROP ROLE readers
+
+connection alice
+statement error (42501)
+GRANT readers TO alice
+
+# Every role may change its own password, and nothing else about itself.
+connection alice
+statement ok
+ALTER ROLE alice PASSWORD 'new password'
+
+connection alice
+statement ok
+ALTER ROLE CURRENT_USER PASSWORD 'newer password'
+
+connection alice
+statement error (42501)
+ALTER ROLE alice CREATEROLE
+
+# ------------------------------------------------------------ superusers
+connection admin
+statement ok
+CREATE ROLE catasql_admin SUPERUSER
+
+# CREATEROLE cannot manage superusers.
+connection manager
+statement error (42501)
+DROP ROLE catasql_admin
+
+connection manager
+statement error (42501)
+GRANT catasql_admin TO manager
+
+connection manager
+statement error (42501)
+ALTER ROLE catasql_admin LOGIN
+
+# ------------------------------------------------------------ DROP ROLE
+connection admin
+statement ok
+CREATE ROLE owner_role
+
+connection admin
+statement ok
+GRANT CREATE ON SCHEMA public TO owner_role
+
+# Objects depend on owner_role: the schema privilege.
+connection admin
+statement error (2BP01)
+DROP ROLE owner_role
+
+connection admin
+statement ok
+REVOKE CREATE ON SCHEMA public FROM owner_role
+
+connection admin
+statement ok
+ALTER TABLE books OWNER TO owner_role
+
+connection admin
+statement error (2BP01)
+DROP ROLE owner_role
+
+connection admin
+statement ok
+ALTER TABLE books OWNER TO alice
+
+connection admin
+statement ok
+DROP ROLE owner_role
+
+# Table privileges also count.
+connection admin
+statement error (2BP01)
+DROP ROLE readers
+
+connection admin
+statement ok
+REVOKE SELECT ON books FROM readers
+
+connection admin
+statement ok
+GRANT readers TO alice
+
+connection admin
+statement ok
+DROP ROLE readers
+
+# Dropping a group removes its memberships.
+connection admin
+statement ok
+CREATE ROLE readers
+
+connection alice
+statement error (42501)
+SET ROLE readers
+
+connection manager
+statement error (55006)
+DROP ROLE manager
+
+# ------------------------------------------------------------ RENAME
+connection admin
+statement ok
+ALTER ROLE writers RENAME TO authors
+
+connection admin
+statement error (42704)
+GRANT writers TO alice
+
+connection admin
+statement ok
+GRANT authors TO alice
+
+connection admin
+statement error (42710)
+ALTER ROLE authors RENAME TO alice
+
+# The rename follows grants: authors still has INSERT on books.
+connection admin
+statement error (2BP01)
+DROP ROLE authors
+
+connection alice
+statement error (0A000)
+ALTER ROLE alice RENAME TO alicia
+
+# ------------------------------------------------------------ transactional role DDL
+connection admin
+statement ok
+BEGIN
+
+connection admin
+statement ok
+CREATE ROLE ghost
+
+connection admin
+statement ok
+ROLLBACK
+
+connection admin
+statement error (42704)
+DROP ROLE ghost
+
+connection admin
+statement ok
+DISCARD ALL
+
+connection admin
+query TT
+SELECT current_user, session_user
+----
+catasql catasql

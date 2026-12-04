@@ -83,11 +83,9 @@ fn session<E: KvEngine, C: ClientInfo + ?Sized>(
         .cloned()
         .unwrap_or_else(|| user.clone());
     let db = Arc::clone(db);
-    client.session_extensions().get_or_insert_with(move || {
-        let mut s = db.session();
-        s.set_identity(user, database);
-        SessionSlot(Mutex::new(s))
-    })
+    client
+        .session_extensions()
+        .get_or_insert_with(move || SessionSlot(Mutex::new(db.session_as(&user, &database))))
 }
 
 fn user_error(e: &Error) -> PgWireError {

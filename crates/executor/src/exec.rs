@@ -31,7 +31,7 @@ impl<E: KvEngine> CatalogReader for TxnCatalog<'_, E> {
 
 /// Per-statement inputs from the session.
 pub(crate) struct Context<'a> {
-    pub(crate) user: &'a str,
+    pub(crate) identity: &'a crate::auth::Identity,
     pub(crate) database: &'a str,
     pub(crate) types: &'a [Option<DataType>],
     pub(crate) params: &'a [Value],
@@ -41,7 +41,10 @@ pub(crate) struct Context<'a> {
 
 impl EvalContext for Context<'_> {
     fn user(&self) -> &str {
-        self.user
+        &self.identity.current_user
+    }
+    fn session_user(&self) -> &str {
+        &self.identity.session_user
     }
     fn database(&self) -> &str {
         self.database
@@ -59,11 +62,24 @@ fn count_tag(verb: &str, n: u64) -> Output {
     }
 }
 
+fn read_only(what: &str) -> Error {
+    Error::new(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        format!("cannot execute {what} in a read-only transaction"),
+    )
+}
+
 pub(crate) fn run<E: KvEngine>(
     txn: &mut Transaction<E>,
     stmt: &Statement,
     ctx: &Context<'_>,
 ) -> Result<Output> {
+    if let Some(tag) = crate::auth::dcl_tag(stmt) {
+        if ctx.read_only {
+            return Err(read_only(tag));
+        }
+        return crate::auth::execute(txn, stmt, ctx.identity);
+    }
     let plan = catasql_planner::plan_with_params(stmt, &TxnCatalog(txn), ctx.types, ctx.params)?;
     if ctx.read_only {
         let what = match &plan {
@@ -77,19 +93,18 @@ pub(crate) fn run<E: KvEngine>(
             Plan::Delete { .. } => Some("DELETE"),
         };
         if let Some(what) = what {
-            return Err(Error::new(
-                SqlState::new(b"25006"),
-                format!("cannot execute {what} in a read-only transaction"),
-            ));
+            return Err(read_only(what));
         }
     }
+    let principal = ctx.identity.principal(txn)?;
+    crate::auth::check_plan(txn, &principal, &plan)?;
     match plan {
         Plan::CreateTable {
             spec,
             if_not_exists,
         } => {
             if !(if_not_exists && TxnCatalog(txn).relation_exists(&spec.name)?) {
-                catasql_catalog::create_table(txn, spec)?;
+                catasql_catalog::create_table(txn, spec, &principal.name)?;
             }
             Ok(Output::command("CREATE TABLE"))
         }

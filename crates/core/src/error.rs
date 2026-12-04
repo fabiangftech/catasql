@@ -58,6 +58,12 @@ impl SqlState {
     pub const INVALID_SCHEMA_NAME: SqlState = SqlState::new(b"3F000");
     pub const DUPLICATE_COLUMN: SqlState = SqlState::new(b"42701");
     pub const UNDEFINED_OBJECT: SqlState = SqlState::new(b"42704");
+    pub const INSUFFICIENT_PRIVILEGE: SqlState = SqlState::new(b"42501");
+    pub const RESERVED_NAME: SqlState = SqlState::new(b"42939");
+    pub const INVALID_GRANT_OPERATION: SqlState = SqlState::new(b"0LP01");
+    pub const DEPENDENT_OBJECTS_STILL_EXIST: SqlState = SqlState::new(b"2BP01");
+    pub const OBJECT_IN_USE: SqlState = SqlState::new(b"55006");
+    pub const INVALID_AUTHORIZATION_SPECIFICATION: SqlState = SqlState::new(b"28000");
     pub const DATATYPE_MISMATCH: SqlState = SqlState::new(b"42804");
     pub const UNDEFINED_FUNCTION: SqlState = SqlState::new(b"42883");
     pub const DUPLICATE_TABLE: SqlState = SqlState::new(b"42P07");

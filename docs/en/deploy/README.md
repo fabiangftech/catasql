@@ -55,7 +55,7 @@ Any stock PostgreSQL driver connects the same way ([Drivers](/en/drivers/)).
 | `CATASQL_LOG` | `info` | Log filter (`tracing` syntax) |
 | `CATASQL_TLS_CERT_FILE` / `CATASQL_TLS_KEY_FILE` | — | Enable TLS |
 
-The server refuses to start without a password, as `postgres` does, unless `CATASQL_AUTH=trust` is set explicitly (local development only).
+The server refuses to start without a password, as `postgres` does, unless `CATASQL_AUTH=trust` is set explicitly (local development only). In trust mode the bootstrap superuser is created without a password, and clients must still connect as an existing role with `LOGIN`.
 
 ### Tags
 

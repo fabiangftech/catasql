@@ -23,7 +23,13 @@ use crate::params::Params;
 
 /// Values a statement reads from its session.
 pub trait EvalContext {
+    /// `current_user`: the role privileges are checked against.
     fn user(&self) -> &str;
+    /// `session_user`: the role that logged in (or `SET SESSION
+    /// AUTHORIZATION`).
+    fn session_user(&self) -> &str {
+        self.user()
+    }
     fn database(&self) -> &str;
 }
 
@@ -46,6 +52,7 @@ pub enum SessionFn {
     CurrentDatabase,
     CurrentSchema,
     CurrentUser,
+    SessionUser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +259,7 @@ impl Expr {
                 SessionFn::CurrentDatabase => "current_database()".into(),
                 SessionFn::CurrentSchema => "current_schema()".into(),
                 SessionFn::CurrentUser => "CURRENT_USER".into(),
+                SessionFn::SessionUser => "SESSION_USER".into(),
             },
             Expr::Neg(e, _) => format!("(- {})", r(e)),
             Expr::Not(e) => format!("(NOT {})", r(e)),
@@ -315,6 +323,7 @@ impl Expr {
                 SessionFn::CurrentDatabase => ctx.database().to_owned(),
                 SessionFn::CurrentSchema => "public".to_owned(),
                 SessionFn::CurrentUser => ctx.user().to_owned(),
+                SessionFn::SessionUser => ctx.session_user().to_owned(),
             }),
             Expr::Neg(e, ty) => match e.eval(row, ctx)? {
                 Value::Null => Value::Null,
@@ -744,6 +753,13 @@ impl Binder<'_, '_, '_> {
 
     fn bind_inner(&mut self, expr: &ast::Expr) -> Result<Bound> {
         use ast::Expr as A;
+        // A reserved word in PostgreSQL, so never a column.
+        if let A::Identifier(i) = expr
+            && i.quote_style.is_none()
+            && i.value.eq_ignore_ascii_case("current_role")
+        {
+            return Ok(Bound::Typed(Expr::Session(SessionFn::CurrentUser)));
+        }
         if let Some((i, ty)) = self.columns.column(expr)? {
             return Ok(Bound::Typed(Expr::Column(i, ty)));
         }
@@ -1126,7 +1142,8 @@ fn session_function(f: &ast::Function) -> Result<Expr> {
         "version" | "pg_catalog.version" => SessionFn::Version,
         "current_database" | "pg_catalog.current_database" => SessionFn::CurrentDatabase,
         "current_schema" | "pg_catalog.current_schema" => SessionFn::CurrentSchema,
-        "current_user" | "session_user" | "user" => SessionFn::CurrentUser,
+        "current_user" | "current_role" | "user" => SessionFn::CurrentUser,
+        "session_user" => SessionFn::SessionUser,
         n if AGGREGATES.contains(&n) => {
             return Err(Error::new(
                 SqlState::new(b"42803"),

@@ -9,6 +9,7 @@
 //!
 //! The pgwire server (step 4) drives the same [`Session`].
 
+mod auth;
 mod exec;
 mod query;
 mod settings;
@@ -61,13 +62,42 @@ impl<E: KvEngine> Database<E> {
         self.txns.begin()
     }
 
+    /// An embedded session. It runs as `catasql`, a built-in superuser with
+    /// no role row (like PostgreSQL's single-user mode), and can switch
+    /// identity with `SET SESSION AUTHORIZATION`.
     pub fn session(self: &Arc<Self>) -> Session<E> {
+        self.new_session(auth::Identity::new("catasql".to_owned(), true), "catasql")
+    }
+
+    /// A session for a role that has already authenticated (the wire
+    /// protocol). Its privileges come from the catalog.
+    pub fn session_as(self: &Arc<Self>, user: &str, database: &str) -> Session<E> {
+        self.new_session(auth::Identity::new(user.to_owned(), false), database)
+    }
+
+    fn new_session(self: &Arc<Self>, identity: auth::Identity, database: &str) -> Session<E> {
         Session {
             db: Arc::clone(self),
             state: TxnState::Idle,
             settings: settings::Settings::default(),
-            user: "catasql".to_owned(),
-            database: "catasql".to_owned(),
+            identity,
+            database: database.to_owned(),
+        }
+    }
+
+    /// Why `user` may not open a session, if it may not: it does not exist
+    /// or lacks `LOGIN` (SQLSTATE `28000`). Password checks are separate.
+    pub fn check_login(&self, user: &str) -> Result<()> {
+        let fail = |msg: String| {
+            Err(Error::new(
+                SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                msg,
+            ))
+        };
+        match catasql_security::get_role(&self.txns.begin(), user)? {
+            None => fail(format!("role \"{user}\" does not exist")),
+            Some(r) if !r.can_login => fail(format!("role \"{user}\" is not permitted to log in")),
+            Some(_) => Ok(()),
         }
     }
 }
@@ -126,7 +156,7 @@ pub struct Session<E: KvEngine> {
     db: Arc<Database<E>>,
     state: TxnState<E>,
     settings: settings::Settings,
-    user: String,
+    identity: auth::Identity,
     database: String,
 }
 
@@ -149,13 +179,6 @@ fn failed_txn_error() -> Error {
 }
 
 impl<E: KvEngine> Session<E> {
-    /// The authenticated user and the database name, for `current_user` and
-    /// `current_database()`.
-    pub fn set_identity(&mut self, user: impl Into<String>, database: impl Into<String>) {
-        self.user = user.into();
-        self.database = database.into();
-    }
-
     pub fn status(&self) -> TxnStatus {
         match self.state {
             TxnState::Idle => TxnStatus::Idle,
@@ -237,6 +260,7 @@ impl<E: KvEngine> Session<E> {
             Statement::StartTransaction { .. }
             | Statement::Commit { .. }
             | Statement::Rollback { .. } => no_params(None),
+            s if auth::dcl_tag(s).is_some() => no_params(None),
             s => match settings::Settings::describe(s) {
                 Some(columns) => no_params(columns),
                 None => match &self.state {
@@ -271,6 +295,16 @@ impl<E: KvEngine> Session<E> {
             .map(Some)
             .collect();
         self.execute_statement(stmt, &types, params)
+    }
+
+    fn change_identity(&mut self, change: auth::IdentityStatement) -> Result<Output> {
+        match &self.state {
+            TxnState::Active(a) => auth::change_identity(&a.txn, &mut self.identity, change),
+            _ => {
+                let txn = self.db.txns.begin();
+                auth::change_identity(&txn, &mut self.identity, change)
+            }
+        }
     }
 
     fn begin(&self, modes: settings::TxnModes) -> Transaction<E> {
@@ -320,6 +354,19 @@ impl<E: KvEngine> Session<E> {
                 if let TxnState::Failed = self.state {
                     return Err(failed_txn_error());
                 }
+                if let Some(change) = auth::identity_statement(stmt) {
+                    let result = change.and_then(|c| self.change_identity(c));
+                    if result.is_err() {
+                        self.fail();
+                    }
+                    return result;
+                }
+                if let Statement::Discard { .. } = stmt {
+                    // DISCARD ALL includes SET SESSION AUTHORIZATION DEFAULT.
+                    let a = self.identity.authenticated.clone();
+                    self.identity.session_user = a.clone();
+                    self.identity.current_user = a;
+                }
                 let active = match &mut self.state {
                     TxnState::Active(a) => Some(&mut a.modes),
                     _ => None,
@@ -331,7 +378,7 @@ impl<E: KvEngine> Session<E> {
                     return result;
                 }
                 let mut ctx = exec::Context {
-                    user: &self.user,
+                    identity: &self.identity,
                     database: &self.database,
                     types,
                     params,

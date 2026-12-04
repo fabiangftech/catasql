@@ -2,6 +2,7 @@ use catasql_core::{Error, Result, SqlState};
 use catasql_storage::codec::{self, KeyWriter, tag};
 use serde::{Deserialize, Serialize};
 
+use crate::acl::AclItem;
 use crate::types::{DataType, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +134,11 @@ pub struct TableDef {
     pub primary_key: Vec<usize>,
     pub checks: Vec<CheckConstraint>,
     pub indexes: Vec<IndexDef>,
+    /// Role that owns the table: it holds every privilege on it, and only
+    /// it (or a superuser) can alter, drop or grant on it.
+    pub owner: String,
+    /// Privileges granted to other roles.
+    pub acl: Vec<AclItem>,
 }
 
 impl TableDef {
@@ -176,6 +182,8 @@ impl TableDef {
             primary_key,
             checks: Vec::new(),
             indexes: Vec::new(),
+            owner: String::new(),
+            acl: Vec::new(),
         })
     }
 

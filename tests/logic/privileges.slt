@@ -1,0 +1,346 @@
+# Table and schema privileges (v0.1 step 8).
+#
+# Embedded sessions start as `catasql`, a built-in superuser. Each
+# connection below switches to a role with SET SESSION AUTHORIZATION and
+# keeps it; `admin` stays the superuser. (A `connection` line applies to the
+# record right after it only.)
+
+statement ok
+CREATE ROLE alice LOGIN
+
+statement ok
+CREATE USER bob
+
+statement ok
+CREATE TABLE accounts (id INT PRIMARY KEY, holder TEXT, balance INT)
+
+statement ok
+INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 50)
+
+connection alice
+statement ok
+SET SESSION AUTHORIZATION alice
+
+connection alice
+query TTT
+SELECT current_user, session_user, current_role
+----
+alice alice alice
+
+# ------------------------------------------------------------ no privileges
+connection alice
+statement error (42501)
+SELECT * FROM accounts
+
+connection alice
+statement error (42501)
+SELECT count(*) FROM accounts
+
+connection alice
+statement error (42501)
+EXPLAIN SELECT * FROM accounts
+
+connection alice
+statement error (42501)
+INSERT INTO accounts VALUES (3, 'carol', 0)
+
+connection alice
+statement error (42501)
+DELETE FROM accounts
+
+# Queries without tables need no privileges.
+connection alice
+query I
+SELECT 1 + 1
+----
+2
+
+# PostgreSQL 15+: PUBLIC has no CREATE on schema public.
+connection alice
+statement error (42501)
+CREATE TABLE mine (id INT PRIMARY KEY)
+
+# Only the owner (or a superuser) can grant, drop or index.
+connection alice
+statement error (42501)
+GRANT SELECT ON accounts TO alice
+
+connection alice
+statement error (42501)
+DROP TABLE accounts
+
+connection alice
+statement error (42501)
+CREATE INDEX accounts_holder ON accounts (holder)
+
+# A missing table is still "does not exist", not "permission denied".
+connection alice
+statement error (42P01)
+SELECT * FROM nothing_here
+
+# ------------------------------------------------------------ SELECT
+connection admin
+statement ok
+GRANT SELECT ON accounts TO alice
+
+connection alice
+query ITI rowsort
+SELECT * FROM accounts
+----
+1 alice 100
+2 bob 50
+
+connection alice
+query T
+EXPLAIN SELECT holder FROM accounts WHERE id = 1
+----
+Index Scan using accounts_pkey on accounts
+  Index Cond: (id = 1)
+
+connection alice
+statement error (42501)
+UPDATE accounts SET balance = 0 WHERE id = 1
+
+# A join needs SELECT on every table.
+connection admin
+statement ok
+CREATE TABLE audit (id INT PRIMARY KEY, note TEXT)
+
+connection alice
+statement error (42501)
+SELECT * FROM accounts a JOIN audit u ON a.id = u.id
+
+# ------------------------------------------------------------ UPDATE and DELETE
+connection admin
+statement ok
+REVOKE SELECT ON accounts FROM alice
+
+connection admin
+statement ok
+GRANT UPDATE, DELETE ON TABLE accounts TO alice
+
+# Writing without reading any column needs only UPDATE.
+connection alice
+statement ok
+UPDATE accounts SET balance = 0
+
+# Reading a column (in WHERE or SET) also needs SELECT, as in PostgreSQL.
+connection alice
+statement error (42501)
+UPDATE accounts SET balance = 1 WHERE id = 1
+
+connection alice
+statement error (42501)
+UPDATE accounts SET balance = balance + 1
+
+connection alice
+statement error (42501)
+DELETE FROM accounts WHERE id = 2
+
+connection alice
+statement error (42501)
+INSERT INTO accounts VALUES (3, 'carol', 0)
+
+connection admin
+query ITI rowsort
+SELECT * FROM accounts
+----
+1 alice 0
+2 bob 0
+
+# ------------------------------------------------------------ PUBLIC and ALL
+connection admin
+statement ok
+REVOKE ALL ON accounts FROM alice
+
+connection admin
+statement ok
+GRANT SELECT ON accounts TO PUBLIC
+
+connection alice
+query I
+SELECT count(*) FROM accounts
+----
+2
+
+connection admin
+statement ok
+REVOKE SELECT ON accounts FROM PUBLIC
+
+connection admin
+statement ok
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO alice
+
+connection alice
+statement ok
+INSERT INTO accounts VALUES (3, 'carol', 10)
+
+connection alice
+query IT
+SELECT * FROM audit
+----
+
+connection alice
+statement ok
+DELETE FROM accounts WHERE id = 3
+
+# ALL does not make alice the owner.
+connection alice
+statement error (42501)
+DROP TABLE audit
+
+connection admin
+statement ok
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM alice
+
+# ------------------------------------------------------------ schema privileges
+connection admin
+statement ok
+GRANT CREATE ON SCHEMA public TO alice
+
+connection alice
+statement ok
+CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)
+
+# The creator owns the table: every privilege, and it can grant.
+connection alice
+statement ok
+INSERT INTO notes VALUES (1, 'mine')
+
+connection alice
+statement ok
+CREATE INDEX notes_body ON notes (body)
+
+connection alice
+statement ok
+GRANT SELECT ON notes TO bob
+
+connection bob
+statement ok
+SET SESSION AUTHORIZATION bob
+
+connection bob
+query T
+SELECT body FROM notes
+----
+mine
+
+connection bob
+statement error (42501)
+INSERT INTO notes VALUES (2, 'bob')
+
+connection bob
+statement error (42501)
+DROP INDEX notes_body
+
+# Revoking USAGE on the schema from PUBLIC hides every table in it.
+connection admin
+statement ok
+REVOKE USAGE ON SCHEMA public FROM PUBLIC
+
+connection bob
+statement error (42501)
+SELECT body FROM notes
+
+connection admin
+statement ok
+GRANT USAGE ON SCHEMA public TO PUBLIC
+
+connection bob
+query T
+SELECT body FROM notes
+----
+mine
+
+# ------------------------------------------------------------ invalid grants
+connection admin
+statement error (42704)
+GRANT SELECT ON accounts TO nobody
+
+connection admin
+statement error (42P01)
+GRANT SELECT ON nothing_here TO alice
+
+connection admin
+statement error (42809)
+GRANT SELECT ON notes_body TO alice
+
+connection admin
+statement error (0LP01)
+GRANT USAGE ON accounts TO alice
+
+connection admin
+statement error (0LP01)
+GRANT SELECT ON SCHEMA public TO alice
+
+connection admin
+statement error (3F000)
+GRANT USAGE ON SCHEMA other TO alice
+
+connection admin
+statement error (0A000)
+GRANT SELECT (holder) ON accounts TO alice
+
+connection admin
+statement error (0A000)
+GRANT SELECT ON accounts TO alice WITH GRANT OPTION
+
+connection admin
+statement error (0A000)
+GRANT CONNECT ON DATABASE catasql TO alice
+
+# Non-superusers cannot grant on schema public (owned by the database owner).
+connection alice
+statement error (42501)
+GRANT CREATE ON SCHEMA public TO bob
+
+# ------------------------------------------------------------ ownership
+connection admin
+statement ok
+ALTER TABLE notes OWNER TO bob
+
+connection alice
+statement error (42501)
+INSERT INTO notes VALUES (2, 'not mine anymore')
+
+connection alice
+statement error (42501)
+ALTER TABLE notes OWNER TO alice
+
+connection bob
+statement ok
+INSERT INTO notes VALUES (2, 'bob')
+
+connection bob
+statement ok
+DROP TABLE notes
+
+# ------------------------------------------------------------ transactional GRANT
+connection admin
+statement ok
+BEGIN
+
+connection admin
+statement ok
+GRANT SELECT ON accounts TO bob
+
+connection admin
+statement ok
+ROLLBACK
+
+connection bob
+statement error (42501)
+SELECT * FROM accounts
+
+# A read-only transaction cannot change privileges.
+connection admin
+statement ok
+BEGIN READ ONLY
+
+connection admin
+statement error (25006)
+GRANT SELECT ON accounts TO bob
+
+connection admin
+statement ok
+ROLLBACK
