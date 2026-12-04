@@ -47,7 +47,8 @@ sql "INSERT INTO smoke VALUES (1, 'persisted'), (2, 'too')"
 if out="$(PGPASSWORD=wrong psql "postgresql://catasql@127.0.0.1:$port/catasql" -X -c "SELECT 1" 2>&1)"; then
   echo "wrong password was accepted"; exit 1
 fi
-[[ "$out" == *"password authentication failed"* ]] || { echo "unexpected auth error: $out"; exit 1; }
+# pgwire capitalises the message ("Password authentication failed").
+[[ "${out,,}" == *"password authentication failed"* ]] || { echo "unexpected auth error: $out"; exit 1; }
 
 echo "--- graceful stop (SIGTERM)"
 docker stop -t 30 "$name" >/dev/null
