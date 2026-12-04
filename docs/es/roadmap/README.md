@@ -18,6 +18,7 @@ flowchart LR
 | Seguridad | Roles, `GRANT`/`REVOKE` sobre tablas |
 | Drivers | Drivers estándar certificados (L1). Esqueletos de wrappers en `drivers/*` con passthrough de SQL |
 | Testing | L0–L6, `stress/crash` kill -9 + LazyFS |
+| Empaquetado | Imagen Docker multi-arquitectura en GHCR (`deploy/docker/`), binarios de release |
 
 **Criterios de salida:** el corpus central de sqllogictest pasa, la matriz Hermitage coincide con la documentada, no se pierde ningún commit confirmado en 10k ciclos de caída y pgbench se ejecuta.
 

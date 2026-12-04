@@ -68,7 +68,7 @@ catasql/
 │   └── reports/                # resultados JSON + histogramas HDR por commit
 ├── examples/                   # ejemplos ejecutables (sql, java, typescript…)
 ├── deploy/
-│   ├── docker/
+│   ├── docker/                 # Dockerfile, documentación del entrypoint (ADR 0012)
 │   └── helm/
 ├── infra/                      # Terraform: máquinas de prueba EC2 efímeras en AWS (modules/, stacks/, scripts/, images/)
 ├── tools/                      # automatización de desarrollo estilo xtask

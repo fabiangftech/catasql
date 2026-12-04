@@ -15,6 +15,7 @@ Los ADR registran *por qué* CataSQL está construido como está. Cada uno enlaz
 | [0009](/es/decisions/0009-repository.md) | Monorepo con carpetas de una sola palabra | Aceptada | — |
 | [0010](/es/decisions/0010-distribution.md) | Multi-Raft detrás de un trait `Replicator`; timestamps HLC desde v0.1 | Propuesta | [distribución](/es/research/distribution.md) |
 | [0011](/es/decisions/0011-infra.md) | Pruebas pesadas en EC2 efímeras de AWS administradas con Terraform (`infra/`) | Aceptada | [pruebas](/es/research/testing.md) |
+| [0012](/es/decisions/0012-docker.md) | Imágenes Docker como canal de distribución de primera clase (GHCR, distroless, multi-arquitectura) | Aceptada | — |
 
 ## Plantilla
 

@@ -15,6 +15,7 @@ ADRs record *why* CataSQL is built the way it is. Each one links to the research
 | [0009](/en/decisions/0009-repository.md) | Monorepo with one-word folders | Accepted | — |
 | [0010](/en/decisions/0010-distribution.md) | Multi-Raft behind a `Replicator` trait; HLC timestamps from v0.1 | Proposed | [distribution](/en/research/distribution.md) |
 | [0011](/en/decisions/0011-infra.md) | Heavy tests on ephemeral AWS EC2 managed by Terraform (`infra/`) | Accepted | [testing](/en/research/testing.md) |
+| [0012](/en/decisions/0012-docker.md) | Docker images as a first-class distribution channel (GHCR, distroless, multi-arch) | Accepted | — |
 
 ## Template
 

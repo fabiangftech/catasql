@@ -84,6 +84,7 @@ Corre semanalmente y antes de cada tag. Es el gate de cada versión del roadmap.
 3. **Reporte completo de benchmarks** (TPC-C, YCSB, OMB, evaluación de reglas) con el hardware, el build y los percentiles.
 4. Verificar los **criterios de salida** de la versión objetivo en el [Roadmap](/es/roadmap/).
 5. Tag `vX.Y.Z` (servidor); los tags de los drivers siguen cuando su conformidad está en verde.
+6. Publicar los binarios del release y la [imagen Docker](/es/deploy/) multi-arquitectura firmada (`X.Y.Z`, `X.Y`, `latest`).
 
 ## Ciclo de vida de una funcionalidad (slice vertical)
 

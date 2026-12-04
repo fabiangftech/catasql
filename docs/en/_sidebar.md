@@ -41,6 +41,8 @@
   - [Strategy](/en/testing/)
   - [Integration & conformance](/en/testing/integration.md)
   - [Stress & benchmarks](/en/testing/stress.md)
+- **Deploy**
+  - [Docker images](/en/deploy/)
 - **Infrastructure**
   - [AWS ephemeral test machines](/en/infra/)
 - **Lifecycle**
@@ -60,3 +62,4 @@
   - [0009 Repository](/en/decisions/0009-repository.md)
   - [0010 Distribution](/en/decisions/0010-distribution.md)
   - [0011 AWS test infra](/en/decisions/0011-infra.md)
+  - [0012 Docker images](/en/decisions/0012-docker.md)
