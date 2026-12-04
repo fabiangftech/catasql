@@ -1,0 +1,254 @@
+//! The commit sequencer: one thread that owns the commit order.
+//!
+//! It drains every pending request into a *group*. For each request in order
+//! it validates write-write conflicts and assigns a `commit_ts`. Then it
+//! writes the whole group with one fsynced batch, publishes the new
+//! visibility watermark, and replies.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use catasql_core::{Env, Error, HlcClock, Result, SqlState, Timestamp};
+use catasql_storage::{Durability, Keyspace, KvEngine, KvSnapshot, WriteBatch};
+
+use crate::mvcc;
+use crate::txn::{Transaction, WriteSet};
+
+/// Upper bound on transactions per group commit.
+const MAX_GROUP: usize = 256;
+/// Bounded queue: callers block (backpressure) instead of growing memory.
+const QUEUE_DEPTH: usize = 1024;
+
+pub(crate) struct CommitRequest {
+    pub(crate) read_ts: Timestamp,
+    pub(crate) writes: WriteSet,
+    pub(crate) reply: SyncSender<Result<Timestamp>>,
+}
+
+enum Msg {
+    Commit(CommitRequest),
+    Shutdown,
+}
+
+pub(crate) struct Shared<E> {
+    pub(crate) engine: Arc<E>,
+    visible: AtomicU64,
+    poisoned: AtomicBool,
+    sender: Mutex<Option<SyncSender<Msg>>>,
+}
+
+impl<E> Shared<E> {
+    pub(crate) fn visible_ts(&self) -> Timestamp {
+        Timestamp::from_raw(self.visible.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn submit(&self, req: CommitRequest) -> Result<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(poisoned_error());
+        }
+        let sender = self
+            .sender
+            .lock()
+            .expect("sender lock poisoned")
+            .clone()
+            .ok_or_else(|| Error::new(SqlState::IO_ERROR, "transaction manager is shut down"))?;
+        sender
+            .send(Msg::Commit(req))
+            .map_err(|_| Error::new(SqlState::IO_ERROR, "commit sequencer stopped"))
+    }
+}
+
+fn poisoned_error() -> Error {
+    Error::new(
+        SqlState::IO_ERROR,
+        "storage write failed earlier; restart the server to recover from the journal",
+    )
+}
+
+/// Entry point of the transaction layer. Owns the sequencer thread.
+pub struct TxnManager<E: KvEngine> {
+    shared: Arc<Shared<E>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl<E: KvEngine> std::fmt::Debug for TxnManager<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxnManager")
+            .field("visible_ts", &self.shared.visible_ts())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E: KvEngine> TxnManager<E> {
+    /// Recovers `last_commit_ts` from storage and starts the sequencer.
+    pub fn open(engine: Arc<E>, env: Env) -> Result<Self> {
+        let last = match engine
+            .snapshot()
+            .get(Keyspace::Meta, &mvcc::last_commit_key())?
+        {
+            Some(raw) => {
+                let bytes: [u8; 8] = raw
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::corrupted("invalid last_commit_ts"))?;
+                Timestamp::from_raw(u64::from_be_bytes(bytes))
+            }
+            None => Timestamp::ZERO,
+        };
+        let (tx, rx) = mpsc::sync_channel(QUEUE_DEPTH);
+        let shared = Arc::new(Shared {
+            engine,
+            visible: AtomicU64::new(last.raw()),
+            poisoned: AtomicBool::new(false),
+            sender: Mutex::new(Some(tx)),
+        });
+        let worker = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("catasql-sequencer".into())
+            .spawn(move || run(worker, rx, HlcClock::resume_after(last), env))
+            .map_err(|e| Error::internal(format!("cannot start sequencer: {e}")))?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn begin(&self) -> Transaction<E> {
+        Transaction::begin(Arc::clone(&self.shared))
+    }
+
+    /// Latest durable, visible commit timestamp.
+    pub fn visible_ts(&self) -> Timestamp {
+        self.shared.visible_ts()
+    }
+}
+
+impl<E: KvEngine> Drop for TxnManager<E> {
+    fn drop(&mut self) {
+        if let Some(sender) = self
+            .shared
+            .sender
+            .lock()
+            .expect("sender lock poisoned")
+            .take()
+        {
+            let _ = sender.send(Msg::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run<E: KvEngine>(shared: Arc<Shared<E>>, rx: Receiver<Msg>, mut hlc: HlcClock, env: Env) {
+    let mut shutting_down = false;
+    while !shutting_down {
+        let mut group = Vec::new();
+        match rx.recv() {
+            Ok(Msg::Commit(req)) => group.push(req),
+            Ok(Msg::Shutdown) | Err(_) => break,
+        }
+        while group.len() < MAX_GROUP {
+            match rx.try_recv() {
+                Ok(Msg::Commit(req)) => group.push(req),
+                Ok(Msg::Shutdown) => {
+                    shutting_down = true; // finish this group, then stop
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        commit_group(&shared, &mut hlc, &env, group);
+    }
+}
+
+fn commit_group<E: KvEngine>(
+    shared: &Shared<E>,
+    hlc: &mut HlcClock,
+    env: &Env,
+    group: Vec<CommitRequest>,
+) {
+    if shared.poisoned.load(Ordering::Acquire) {
+        for req in group {
+            let _ = req.reply.send(Err(poisoned_error()));
+        }
+        return;
+    }
+
+    let snap = shared.engine.snapshot();
+    let mut batch = WriteBatch::new();
+    let mut written: HashSet<(Keyspace, Vec<u8>)> = HashSet::new();
+    let mut outcomes: Vec<(SyncSender<Result<Timestamp>>, Result<Timestamp>)> =
+        Vec::with_capacity(group.len());
+    let mut last_ts = None;
+
+    for req in group {
+        let outcome = match find_conflict(&snap, &written, &req) {
+            Err(e) => Err(e),
+            Ok(Some(())) => Err(Error::new(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent update",
+            )),
+            Ok(None) => {
+                let ts = hlc.next(env.clock.now_millis());
+                for ((ks, key), value) in &req.writes {
+                    batch.put(
+                        *ks,
+                        mvcc::version_key(key, ts),
+                        mvcc::encode_value(value.as_deref()),
+                    );
+                    written.insert((*ks, key.clone()));
+                }
+                last_ts = Some(ts);
+                Ok(ts)
+            }
+        };
+        outcomes.push((req.reply, outcome));
+    }
+
+    if let Some(ts) = last_ts {
+        batch.put(
+            Keyspace::Meta,
+            mvcc::last_commit_key(),
+            ts.raw().to_be_bytes().to_vec(),
+        );
+        if let Err(e) = shared.engine.write_batch(batch, Durability::Sync) {
+            // fsyncgate policy: never retry a failed fsync. Refuse all further
+            // commits; recovery replays the journal on restart.
+            shared.poisoned.store(true, Ordering::Release);
+            for (reply, outcome) in outcomes {
+                // Conflicts keep their own error; would-be commits get the I/O error.
+                let err = outcome.err().unwrap_or_else(|| e.clone());
+                let _ = reply.send(Err(err));
+            }
+            return;
+        }
+        shared.visible.store(ts.raw(), Ordering::Release);
+    }
+    for (reply, outcome) in outcomes {
+        let _ = reply.send(outcome);
+    }
+}
+
+/// `Some(())` if any key of `req` was committed after `req.read_ts`, either
+/// on disk or by an earlier transaction of the same group.
+fn find_conflict(
+    snap: &impl KvSnapshot,
+    written: &HashSet<(Keyspace, Vec<u8>)>,
+    req: &CommitRequest,
+) -> Result<Option<()>> {
+    for (ks, key) in req.writes.keys() {
+        if written.contains(&(*ks, key.clone())) {
+            return Ok(Some(()));
+        }
+        if let Some(ts) = mvcc::latest_commit_ts(snap, *ks, key)?
+            && ts > req.read_ts
+        {
+            return Ok(Some(()));
+        }
+    }
+    Ok(None)
+}

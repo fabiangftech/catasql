@@ -8,11 +8,18 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[[bin]]
+name = "crashwriter"
+path = "src/bin/crashwriter.rs"
+test = false
+
 [dependencies]
 catasql-core.workspace = true
+catasql-storage.workspace = true
+catasql-transaction.workspace = true
 
 [dev-dependencies]
-catasql-storage.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

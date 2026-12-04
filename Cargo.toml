@@ -29,6 +29,7 @@ repository = "https://github.com/fabiangftech/catasql"
 # Add an entry here when another crate starts depending on it.
 catasql-core = { path = "crates/core", version = "0.1.0" }
 catasql-storage = { path = "crates/storage", version = "0.1.0" }
+catasql-transaction = { path = "crates/transaction", version = "0.1.0" }
 
 # External
 thiserror = "2"

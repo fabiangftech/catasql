@@ -74,7 +74,9 @@ pub enum WriteOp {
         ks: Keyspace,
         key: Vec<u8>,
     },
-    /// Deletes `[start, end)`. Cheap on LSM backends (topic retention, GC).
+    /// Deletes every key in `[start, end)` that existed **before** this batch.
+    /// Do not mix it with puts into the same range in one batch: backends may
+    /// apply it against the pre-batch state.
     DeleteRange {
         ks: Keyspace,
         start: Vec<u8>,

@@ -7,7 +7,9 @@ yanked = "deny"
 
 [licenses]
 version = 2
-allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+# Permissive only. "BSL-1.0" is the Boost Software License (xxhash-rust via fjall),
+# not the Business Source License. "0BSD" comes from varint-rs via fjall.
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "0BSD", "BSL-1.0"]
 confidence-threshold = 0.9
 # The allow list anticipates future dependencies; do not warn about unused entries.
 unused-allowed-license = "allow"

@@ -10,12 +10,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Current state
 
-v0.1 has started. The Rust workspace exists, and step 1 of the v0.1 build order (`docs/en/lifecycle/README.md`) is done:
+v0.1 is in progress. Steps 1–2 of the build order (`docs/en/lifecycle/README.md`) are done:
 
 - `crates/core`: `Env` (clock + seeded RNG), HLC-shaped `Timestamp`/`HlcClock`, SQLSTATE `Error`.
-- `crates/storage`: the `KvEngine`/`KvSnapshot` traits, `MemoryEngine`, and the memcomparable key codec in `codec.rs` (tags + `row_key`/`event_key`).
+- `crates/storage`:
+  - the `KvEngine`/`KvSnapshot` traits;
+  - `MemoryEngine` (tests) and `FjallEngine` (fjall 3, persistent);
+  - the memcomparable key codec in `codec.rs`.
+- `crates/transaction`:
+  - `TxnManager` + `Transaction`: MVCC with keys stored as `key ‖ ~commit_ts`;
+  - snapshot reads with read-your-own-writes, and `scan_prefix`;
+  - a single sequencer thread that does group commit (one fsynced batch per group) and first-committer-wins conflicts (`40001`);
+  - `last_commit_ts` recovery.
+- `tests/integration`: the MVCC storage test, plus the kill -9 durability test (`tests/crash.rs` drives the `crashwriter` binary).
 
-The other crates are documented stubs. The next step is the fjall backend, the commit sequencer and MVCC reads (in `storage` and `transaction`). Drivers, `infra/` and the remaining test folders do not exist yet.
+The other crates are documented stubs. The next step (3) is the catalog plus `CREATE TABLE` and `INSERT`/`SELECT` by PK (embedded).
+
+**Known limitations, intentional for now:**
+
+- Isolation is snapshot isolation; SERIALIZABLE arrives in step 6.
+- On fjall, `DeleteRange` is expanded into point deletes.
+- After a failed fsync the manager refuses all further commits until the process restarts.
 
 **Sources of truth:**
 
@@ -32,6 +47,7 @@ cargo test --workspace                              # CI uses: cargo nextest run
 cargo test -p catasql-storage                       # one crate
 cargo test -p catasql-storage codec::tests::roundtrip   # one test
 cargo test -p catasql-tests --test mvcc_storage     # one integration test file
+CATASQL_CRASH_CYCLES=30 CATASQL_SEED=7 cargo test -p catasql-tests --test crash -- --nocapture   # kill -9 durability
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo run -p catasql-server                         # catasqld (placeholder binary for now)

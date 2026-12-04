@@ -50,6 +50,7 @@ impl KvEngine for MemoryEngine {
         let mut guard = self.state.write().expect("memory engine lock poisoned");
         // Build the new version aside and swap it in, so readers never see a
         // half-applied batch.
+        let before = guard.clone();
         let mut next: Trees = (**guard).clone();
         for op in batch.ops() {
             match op {
@@ -64,8 +65,8 @@ impl KvEngine for MemoryEngine {
                     }
                 }
                 WriteOp::DeleteRange { ks, start, end } => {
-                    if let Some(tree) = next.get_mut(ks) {
-                        let doomed: Vec<Vec<u8>> = tree
+                    if let (Some(old), Some(tree)) = (before.get(ks), next.get_mut(ks)) {
+                        let doomed: Vec<Vec<u8>> = old
                             .range::<[u8], _>((
                                 Bound::Included(start.as_slice()),
                                 Bound::Excluded(end.as_slice()),

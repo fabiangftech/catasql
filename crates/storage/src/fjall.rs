@@ -1,0 +1,220 @@
+//! Persistent backend on fjall 3 (pure-Rust LSM), ADR 0002.
+//!
+//! - Every [`Keyspace`] is a fjall keyspace (its own LSM tree). All of them
+//!   share one journal, so a batch across keyspaces is atomic.
+//! - The journal is the WAL in v0.1. [`Durability::Sync`] means `fsync`
+//!   (`PersistMode::SyncAll`) before `write_batch` returns.
+//! - fjall batches have no range tombstone. A `DeleteRange` is expanded into
+//!   point deletes, read from a snapshot taken before the batch, inside the
+//!   same atomic batch. That is correct, but costs O(n). TODO: use a native
+//!   range delete or a compaction filter once topic retention lands (v0.2).
+//! - fjall poisons the database after a failed fsync. Every later write
+//!   fails, and the process must restart and recover (fsyncgate policy).
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::path::Path;
+
+use catasql_core::{Error, Result, SqlState};
+use fjall::{Database, KeyspaceCreateOptions, PersistMode, Readable};
+
+use crate::engine::{
+    Durability, KeyRange, Keyspace, KvEngine, KvIter, KvSnapshot, WriteBatch, WriteOp,
+};
+
+fn io_err(e: fjall::Error) -> Error {
+    Error::new(SqlState::IO_ERROR, format!("storage: {e}"))
+}
+
+/// Persistent [`KvEngine`] backed by fjall.
+pub struct FjallEngine {
+    db: Database,
+    trees: BTreeMap<Keyspace, fjall::Keyspace>,
+}
+
+impl std::fmt::Debug for FjallEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FjallEngine").finish_non_exhaustive()
+    }
+}
+
+impl FjallEngine {
+    /// Opens (or creates) the database at `path` and replays its journal.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let db = Database::builder(path.as_ref())
+            // We decide durability per batch; never let fjall fsync behind our back.
+            .manual_journal_persist(true)
+            .open()
+            .map_err(io_err)?;
+        let mut trees = BTreeMap::new();
+        for ks in Keyspace::ALL {
+            let tree = db
+                .keyspace(ks.name(), KeyspaceCreateOptions::default)
+                .map_err(io_err)?;
+            trees.insert(ks, tree);
+        }
+        Ok(Self { db, trees })
+    }
+
+    fn tree(&self, ks: Keyspace) -> &fjall::Keyspace {
+        &self.trees[&ks]
+    }
+}
+
+/// A consistent cross-keyspace snapshot.
+pub struct FjallSnapshot {
+    snap: fjall::Snapshot,
+    trees: BTreeMap<Keyspace, fjall::Keyspace>,
+}
+
+impl std::fmt::Debug for FjallSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FjallSnapshot").finish_non_exhaustive()
+    }
+}
+
+impl KvEngine for FjallEngine {
+    type Snapshot = FjallSnapshot;
+
+    fn snapshot(&self) -> FjallSnapshot {
+        FjallSnapshot {
+            snap: self.db.snapshot(),
+            trees: self.trees.clone(),
+        }
+    }
+
+    fn write_batch(&self, batch: WriteBatch, durability: Durability) -> Result<()> {
+        let mode = match durability {
+            Durability::Sync => PersistMode::SyncAll,
+            Durability::Buffered => PersistMode::Buffer,
+        };
+        let has_range_delete = batch
+            .ops()
+            .iter()
+            .any(|op| matches!(op, WriteOp::DeleteRange { .. }));
+        let snap = has_range_delete.then(|| self.snapshot());
+
+        let mut fb = self.db.batch().durability(Some(mode));
+        for op in batch.ops() {
+            match op {
+                WriteOp::Put { ks, key, value } => {
+                    fb.insert(self.tree(*ks), key.as_slice(), value.as_slice())
+                }
+                WriteOp::Delete { ks, key } => fb.remove(self.tree(*ks), key.as_slice()),
+                WriteOp::DeleteRange { ks, start, end } => {
+                    let snap = snap.as_ref().expect("snapshot taken for range deletes");
+                    for item in snap.scan(*ks, KeyRange::between(start.clone(), end.clone())) {
+                        let (key, _) = item?;
+                        fb.remove(self.tree(*ks), key);
+                    }
+                }
+            }
+        }
+        fb.commit().map_err(io_err)
+    }
+}
+
+fn to_bounds(range: &KeyRange) -> (Bound<&[u8]>, Bound<&[u8]>) {
+    fn conv(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+        match b {
+            Bound::Included(v) => Bound::Included(v.as_slice()),
+            Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+    (conv(&range.start), conv(&range.end))
+}
+
+fn guard_to_pair(g: fjall::Guard) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (k, v) = g.into_inner().map_err(io_err)?;
+    Ok((k.to_vec(), v.to_vec()))
+}
+
+impl KvSnapshot for FjallSnapshot {
+    fn get(&self, ks: Keyspace, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .snap
+            .get(&self.trees[&ks], key)
+            .map_err(io_err)?
+            .map(|v| v.to_vec()))
+    }
+
+    fn scan(&self, ks: Keyspace, range: KeyRange) -> KvIter<'_> {
+        Box::new(
+            self.snap
+                .range::<&[u8], _>(&self.trees[&ks], to_bounds(&range))
+                .map(guard_to_pair),
+        )
+    }
+
+    fn scan_rev(&self, ks: Keyspace, range: KeyRange) -> KvIter<'_> {
+        Box::new(
+            self.snap
+                .range::<&[u8], _>(&self.trees[&ks], to_bounds(&range))
+                .rev()
+                .map(guard_to_pair),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_batch_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = FjallEngine::open(dir.path()).unwrap();
+            let mut batch = WriteBatch::new();
+            batch.put(Keyspace::Rows, b"t1".to_vec(), b"row".to_vec());
+            batch.put(Keyspace::Events, b"e1".to_vec(), b"event".to_vec());
+            engine.write_batch(batch, Durability::Sync).unwrap();
+        }
+        let engine = FjallEngine::open(dir.path()).unwrap();
+        let snap = engine.snapshot();
+        assert_eq!(
+            snap.get(Keyspace::Rows, b"t1").unwrap().as_deref(),
+            Some(&b"row"[..])
+        );
+        assert_eq!(
+            snap.get(Keyspace::Events, b"e1").unwrap().as_deref(),
+            Some(&b"event"[..])
+        );
+    }
+
+    #[test]
+    fn snapshot_isolation_scans_and_range_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = FjallEngine::open(dir.path()).unwrap();
+        let mut batch = WriteBatch::new();
+        for i in 0u8..10 {
+            batch.put(Keyspace::Events, vec![b'e', i], vec![i]);
+        }
+        engine.write_batch(batch, Durability::Buffered).unwrap();
+        let before = engine.snapshot();
+
+        let mut retention = WriteBatch::new();
+        retention.delete_range(Keyspace::Events, vec![b'e', 0], vec![b'e', 7]);
+        engine.write_batch(retention, Durability::Sync).unwrap();
+
+        let keys = |it: KvIter<'_>| it.map(|r| r.unwrap().0).collect::<Vec<_>>();
+        assert_eq!(
+            keys(before.scan(Keyspace::Events, KeyRange::all())).len(),
+            10,
+            "old snapshot unchanged"
+        );
+        assert_eq!(
+            keys(engine.snapshot().scan(Keyspace::Events, KeyRange::all())),
+            vec![vec![b'e', 7], vec![b'e', 8], vec![b'e', 9]]
+        );
+        assert_eq!(
+            keys(
+                engine
+                    .snapshot()
+                    .scan_rev(Keyspace::Events, KeyRange::prefix(vec![b'e']))
+            )[0],
+            vec![b'e', 9]
+        );
+    }
+}

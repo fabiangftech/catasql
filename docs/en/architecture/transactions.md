@@ -62,7 +62,7 @@ sequenceDiagram
 | REPEATABLE READ | Write-write conflicts on keys written since `read_ts` |
 | SERIALIZABLE | REPEATABLE READ + read-set (point keys + scanned ranges) must be unchanged since `read_ts` |
 
-The sequencer keeps a sliding **recent-writes index** (`key → last commit_ts`), bounded by the oldest active `read_ts`. Older transactions are aborted with `40001`.
+**v0.1 implementation:** to detect write-write conflicts, the sequencer checks the newest committed version of each written key in a fresh storage snapshot, plus the keys already written by earlier transactions of the same group. No extra in-memory structure is needed. Once read-set validation lands (SERIALIZABLE, step 6), a sliding **recent-writes index** (`key → last commit_ts`), bounded by the oldest active `read_ts`, can replace the storage lookups.
 
 ## Unified atomicity
 

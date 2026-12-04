@@ -62,7 +62,7 @@ sequenceDiagram
 | REPEATABLE READ | Conflictos escritura-escritura sobre claves escritas desde `read_ts` |
 | SERIALIZABLE | REPEATABLE READ + el read set (claves puntuales + rangos escaneados) debe permanecer sin cambios desde `read_ts` |
 
-El secuenciador mantiene un **índice de escrituras recientes** deslizante (`key → last commit_ts`), acotado por el `read_ts` activo más antiguo. Las transacciones más antiguas se abortan con `40001`.
+**Implementación v0.1:** para detectar conflictos escritura-escritura, el secuenciador revisa la versión confirmada más reciente de cada clave escrita en un snapshot nuevo del almacenamiento, además de las claves que ya escribieron las transacciones anteriores del mismo grupo. No hace falta ninguna estructura extra en memoria. Cuando llegue la validación del read set (SERIALIZABLE, paso 6), un **índice de escrituras recientes** deslizante (`key → last commit_ts`), acotado por el `read_ts` activo más antiguo, puede reemplazar las consultas al almacenamiento.
 
 ## Atomicidad unificada
 

@@ -7,5 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+catasql-core.workspace = true
+catasql-storage.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

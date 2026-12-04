@@ -9,9 +9,11 @@ repository.workspace = true
 
 [dependencies]
 catasql-core.workspace = true
+fjall = "3"
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

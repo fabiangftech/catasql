@@ -8,13 +8,15 @@
 //!
 //! Backends:
 //! - [`MemoryEngine`]: tests and deterministic simulation (v0.1 step 1).
-//! - fjall: default persistent backend (v0.1 step 2).
+//! - [`FjallEngine`]: default persistent backend (v0.1 step 2).
 
 pub mod codec;
 mod engine;
+mod fjall;
 mod memory;
 
 pub use engine::{
     Durability, KeyRange, Keyspace, KvEngine, KvIter, KvSnapshot, WriteBatch, WriteOp,
 };
+pub use fjall::{FjallEngine, FjallSnapshot};
 pub use memory::MemoryEngine;
