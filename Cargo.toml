@@ -36,6 +36,7 @@ catasql-planner = { path = "crates/planner", version = "0.1.0" }
 catasql-executor = { path = "crates/executor", version = "0.1.0" }
 catasql-security = { path = "crates/security", version = "0.1.0" }
 catasql-protocol = { path = "crates/protocol", version = "0.1.0" }
+catasql-client = { path = "crates/client", version = "0.1.0" }
 
 # External
 thiserror = "2"

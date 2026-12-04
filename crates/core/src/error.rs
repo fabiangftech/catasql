@@ -15,6 +15,15 @@ impl SqlState {
         Self(*code)
     }
 
+    /// Parses a five-character code such as `"40001"` (as sent on the wire).
+    pub fn from_code(code: &str) -> Option<Self> {
+        let bytes: [u8; 5] = code.as_bytes().try_into().ok()?;
+        bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            .then_some(Self(bytes))
+    }
+
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).expect("SQLSTATE is ASCII")
     }

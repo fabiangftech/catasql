@@ -28,7 +28,7 @@ drivers/python/
 ```python
 import catasql
 
-async with await catasql.AsyncConnection.connect("postgresql://app@localhost/retail") as conn:
+async with await catasql.AsyncConnection.connect("catasql://app@localhost/retail") as conn:
     await conn.execute("UPDATE products SET price = %s WHERE sku = %s", (459990, "SKU-100"))
     await conn.publish("price_events", key="SKU-100", payload={"event_type": "PriceChanged"})
 

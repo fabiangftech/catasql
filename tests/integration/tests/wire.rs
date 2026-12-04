@@ -386,3 +386,87 @@ async fn driver_startup_queries() {
         .await
         .unwrap();
 }
+
+// ------------------------------------------------------------ catasql-client
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_client_with_catasql_urls() {
+    use catasql_client::{Client, Error, SqlState};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let server = start().await;
+    let url = format!("catasql://alice:s3cret@127.0.0.1:{}/catasql", server.port);
+    let mut client = Client::connect(&url).await.unwrap();
+    assert_eq!(client.catasql_version(), Some(catasql_core::VERSION));
+
+    client
+        .batch_execute("CREATE TABLE k (id BIGINT PRIMARY KEY, who TEXT)")
+        .await
+        .unwrap();
+    client
+        .execute("INSERT INTO k VALUES ($1, $2)", &[&1i64, &"a"])
+        .await
+        .unwrap();
+
+    // Typed SQLSTATEs.
+    let err = Error::from(
+        client
+            .execute("INSERT INTO k VALUES ($1, $2)", &[&1i64, &"dup"])
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.sqlstate(), Some(SqlState::UNIQUE_VIOLATION));
+    assert!(!err.is_retryable());
+
+    let bad = Client::connect(&format!(
+        "catasql://alice:nope@127.0.0.1:{}/catasql",
+        server.port
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        bad.sqlstate().map(|s| s.as_str().to_owned()).as_deref(),
+        Some("28P01")
+    );
+
+    // A write-write conflict (40001) is retried transparently: on the first
+    // attempt another session commits id 10 under our feet; the retry sees it
+    // and takes id 11 instead.
+    let other = Client::connect(&url).await.unwrap();
+    let runs = AtomicU32::new(0);
+    let taken = client
+        .transaction_with_retry(3, async |tx| {
+            let attempt = runs.fetch_add(1, Ordering::SeqCst) + 1;
+            let free = tx
+                .query_opt("SELECT id FROM k WHERE id = $1", &[&10i64])
+                .await?
+                .is_none();
+            let id: i64 = if free { 10 } else { 11 };
+            tx.execute("INSERT INTO k VALUES ($1, $2)", &[&id, &"retry"])
+                .await?;
+            if attempt == 1 {
+                other
+                    .execute("INSERT INTO k VALUES ($1, $2)", &[&10i64, &"other"])
+                    .await?;
+            }
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    assert_eq!((taken, runs.load(Ordering::SeqCst)), (11, 2));
+
+    // With a single attempt the conflict is returned, marked retryable.
+    let err = client
+        .transaction_with_retry(1, async |tx| {
+            tx.execute("INSERT INTO k VALUES ($1, $2)", &[&20i64, &"me"])
+                .await?;
+            other
+                .execute("INSERT INTO k VALUES ($1, $2)", &[&20i64, &"other"])
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), Some(SqlState::SERIALIZATION_FAILURE));
+    assert!(err.is_retryable());
+}

@@ -13,7 +13,7 @@
 use catasql_client::{Client, SubscribeOptions};
 use futures::StreamExt;
 
-let client = Client::connect("postgresql://app@localhost/retail").await?;
+let client = Client::connect("catasql://app@localhost/retail").await?;
 
 client.execute("UPDATE products SET price = $1 WHERE sku = $2", &[&459990_i64, &"SKU-100"]).await?;
 client.publish("price_events", Some("SKU-100"), &serde_json::json!({"event_type": "PriceChanged"})).await?;
@@ -31,6 +31,33 @@ while let Some(ev) = sub.next().await {
     tx.commit().await?;
 }
 ```
+
+## What exists today (v0.1)
+
+The first slice of the client is in `crates/client`:
+
+```rust
+use catasql_client::{Client, SqlState};
+
+let mut client = Client::connect("catasql://app:secret@localhost:5432/retail").await?;
+assert!(client.catasql_version().is_some());
+
+// Every tokio-postgres method is available through Deref.
+client.execute("INSERT INTO products VALUES ($1, $2)", &[&1_i64, &"SKU-100"]).await?;
+
+// Retries the whole transaction on 40001 and the other retryable codes.
+client.transaction_with_retry(5, async |tx| {
+    tx.execute("INSERT INTO orders VALUES ($1)", &[&42_i64]).await?;
+    Ok(())
+}).await?;
+```
+
+- **Connection strings.** `catasql://user:password@host:port/database?param=value` is the primary form.
+  - `postgresql://`, `postgres://` and libpq `key=value` strings are accepted for compatibility.
+  - Defaults: host `localhost`, port `5432`, user `catasql`, `application_name=catasql-client`.
+- **Typed errors.** `Error::sqlstate()` returns a `catasql_core::SqlState`, and `Error::is_retryable()` is true for `40001`, `40P01` and the retryable `CQ` codes.
+- **TLS** is not available yet: `sslmode=require` is refused rather than silently ignored.
+- **Not yet available:** `publish`, `subscribe`, `ack`, `evaluate`, `signal` and the pool. They arrive with the features they wrap.
 
 ## Notes
 

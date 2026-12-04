@@ -248,6 +248,12 @@ dependencies = [
 [[package]]
 name = "catasql-client"
 version = "0.1.0"
+dependencies = [
+ "catasql-core",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+]
 
 [[package]]
 name = "catasql-core"
@@ -344,6 +350,7 @@ version = "0.1.0"
 name = "catasql-tests"
 version = "0.1.0"
 dependencies = [
+ "catasql-client",
  "catasql-core",
  "catasql-executor",
  "catasql-protocol",

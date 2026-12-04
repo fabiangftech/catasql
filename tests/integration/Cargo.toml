@@ -19,6 +19,7 @@ catasql-storage.workspace = true
 catasql-transaction.workspace = true
 
 [dev-dependencies]
+catasql-client.workspace = true
 catasql-executor.workspace = true
 catasql-protocol.workspace = true
 catasql-security.workspace = true

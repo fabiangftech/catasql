@@ -45,6 +45,8 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `deploy/docker/smoke.sh <image>` checks the health check, psql, a wrong password, SIGTERM and a restart on the same volume. The `docker.yml` workflow runs it when `crates/` or `deploy/docker/` change.
   - Nothing is published yet: multi-arch publishing with signing comes with `v0.1.0`. Metrics, `CATASQL_LOG` and TLS are still missing.
 
+- `crates/client` (first slice): `Client::connect("catasql://…")`; `postgresql://` and libpq strings are accepted for compatibility. Typed `Error::sqlstate()`/`is_retryable()`, `transaction_with_retry` (retries on `40001`), and `Deref` to `tokio_postgres::Client`. Docs and examples lead with `catasql://`.
+
 The other crates are documented stubs. Next: step 5 (secondary indexes, `UPDATE`/`DELETE`, constraints).
 
 **Known limitations, intentional for now:**
