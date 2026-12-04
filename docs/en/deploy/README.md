@@ -2,7 +2,17 @@
 
 CataSQL ships as a multi-arch OCI image, designed to feel like the official `postgres` image. Decision: [ADR 0012](/en/decisions/0012-docker.md).
 
-> **Status:** planned. The `Dockerfile` lands with v0.1 step 4 (when `catasqld` serves the PostgreSQL protocol). Images are published from the first tag, `v0.1.0`; `edge` images follow once the nightly loop exists.
+> **Status:** the image builds from `deploy/docker/Dockerfile` (v0.1 step 4c), and CI runs `deploy/docker/smoke.sh` on every change to `crates/` or `deploy/docker/`. The smoke test covers:
+>
+> - the health check;
+> - SQL through `psql`;
+> - a wrong password, refused;
+> - a SIGTERM stop with exit code 0;
+> - data surviving a restart on the same volume.
+>
+> No image is published yet. Publishing starts with the first tag, `v0.1.0`; `edge` images follow once the nightly loop exists.
+>
+> These parts of the contract below are not implemented yet: port `9464` (metrics), `CATASQL_LOG`, and TLS (`CATASQL_TLS_*`). Build locally with `docker build -f deploy/docker/Dockerfile -t catasql .` from the repository root.
 
 ## Quick start
 

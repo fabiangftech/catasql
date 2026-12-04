@@ -1,0 +1,13 @@
+# Keep the build context small and secret-free.
+target/
+**/node_modules/
+infra/runs/
+**/.terraform/
+*.tfstate*
+.env
+.env.*
+*.pem
+*.key
+.git/
+docs/
+.idea/

@@ -40,7 +40,12 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `protocol/src/handler.rs`: `ExtendedQueryHandler` with a `QueryParser`; parameters decoded in text or binary, results in the format each column requests. Portal `max_rows` is ignored (all rows are sent).
   - `tests/conformance/stock/`: smoke programs for stock pgjdbc, pgx, psycopg 3 and node-postgres; `run.sh` starts a throwaway catasqld; CI job `drivers` runs all four.
 
-The other crates are documented stubs. Next: step 4c (`deploy/docker/` image + CI smoke test), then step 5 (secondary indexes, `UPDATE`/`DELETE`, constraints).
+- Step 4c (Docker) is done:
+  - `deploy/docker/Dockerfile`: `rust:1-bookworm` builder → `distroless/cc-debian12:nonroot`; the build context is the repo root (`.dockerignore` keeps out `target/`, `.env` and `.git/`).
+  - `deploy/docker/smoke.sh <image>` checks the health check, psql, a wrong password, SIGTERM and a restart on the same volume. The `docker.yml` workflow runs it when `crates/` or `deploy/docker/` change.
+  - Nothing is published yet: multi-arch publishing with signing comes with `v0.1.0`. Metrics, `CATASQL_LOG` and TLS are still missing.
+
+The other crates are documented stubs. Next: step 5 (secondary indexes, `UPDATE`/`DELETE`, constraints).
 
 **Known limitations, intentional for now:**
 
@@ -74,6 +79,7 @@ CATASQL_PASSWORD=pencil cargo run -p catasql-server -- --data-dir /tmp/catasql  
 psql "postgresql://catasql:pencil@127.0.0.1:5432/catasql"                          # connect with stock psql
 cargo test -p catasql-tests --test wire               # tokio-postgres end-to-end (SCRAM, simple + extended query)
 tests/conformance/stock/run.sh                        # stock pgjdbc/pgx/psycopg/node-postgres smoke (skips missing toolchains)
+docker build -f deploy/docker/Dockerfile -t catasql . && deploy/docker/smoke.sh catasql   # image smoke (needs docker + psql)
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy, cargo-deny and nextest on Linux and macOS.
