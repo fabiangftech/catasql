@@ -1,0 +1,71 @@
+# Hash join and nested loop must agree (v0.1 step 7). `(a.k = b.k) = true`
+# is not a plain equality, so it forces a nested loop; the expected counts
+# and checksums were computed independently with PostgreSQL semantics.
+
+statement ok
+CREATE TABLE ja (id INT PRIMARY KEY, k INT, v INT)
+
+statement ok
+CREATE TABLE jb (id INT PRIMARY KEY, k INT, v INT)
+
+statement ok
+INSERT INTO ja VALUES (1, 5, 2), (2, 5, 0), (3, 1, 8), (4, 1, 5), (5, NULL, 8), (6, 3, 0), (7, 1, 6), (8, 5, 1), (9, 3, 1), (10, 5, 0), (11, 1, 3), (12, NULL, 9), (13, 5, 0), (14, 3, 0), (15, 2, 4), (16, 5, 2), (17, 1, 9), (18, 4, 8), (19, 2, 1), (20, 3, 5), (21, 1, 8), (22, 1, 9), (23, NULL, 9), (24, 3, 7), (25, 5, 5), (26, 6, 9), (27, 6, 5), (28, 4, 3), (29, 2, 3), (30, 1, 9), (31, 4, 8), (32, 6, 5), (33, 6, 4), (34, 1, 1), (35, 5, 2), (36, 5, 2), (37, 6, 6), (38, NULL, 1), (39, 5, 5), (40, 5, 9)
+
+statement ok
+INSERT INTO jb VALUES (1, 6, 9), (2, 6, 1), (3, 1, 4), (4, 6, 1), (5, NULL, 4), (6, 6, 4), (7, 5, 5), (8, NULL, 7), (9, 5, 2), (10, 1, 7), (11, NULL, 3), (12, 4, 2), (13, 3, 6), (14, 5, 7), (15, 1, 2), (16, 6, 6), (17, 4, 2), (18, 5, 8), (19, 4, 6), (20, 5, 6), (21, 3, 2), (22, 1, 2), (23, 2, 3), (24, 3, 0), (25, 6, 9), (26, 2, 4), (27, 4, 0), (28, 2, 6), (29, 5, 9), (30, 5, 2)
+
+# INNER JOIN, hash join
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja INNER JOIN jb ON ja.k = jb.k AND ja.v <= jb.v
+----
+108 2148 1894 0
+
+# INNER JOIN, nested loop
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja INNER JOIN jb ON (ja.k = jb.k) = true AND ja.v <= jb.v
+----
+108 2148 1894 0
+
+# LEFT JOIN, hash join
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja LEFT JOIN jb ON ja.k = jb.k AND ja.v <= jb.v
+----
+120 2392 1894 12
+
+# LEFT JOIN, nested loop
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja LEFT JOIN jb ON (ja.k = jb.k) = true AND ja.v <= jb.v
+----
+120 2392 1894 12
+
+# RIGHT JOIN, hash join
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja RIGHT JOIN jb ON ja.k = jb.k AND ja.v <= jb.v
+----
+116 2148 1980 8
+
+# RIGHT JOIN, nested loop
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja RIGHT JOIN jb ON (ja.k = jb.k) = true AND ja.v <= jb.v
+----
+116 2148 1980 8
+
+# FULL JOIN, hash join
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja FULL JOIN jb ON ja.k = jb.k AND ja.v <= jb.v
+----
+128 2392 1980 20
+
+# FULL JOIN, nested loop
+query IIII
+SELECT count(*), COALESCE(sum(ja.id), 0), COALESCE(sum(jb.id), 0), count(*) FILTER (WHERE ja.id IS NULL OR jb.id IS NULL) FROM ja FULL JOIN jb ON (ja.k = jb.k) = true AND ja.v <= jb.v
+----
+128 2392 1980 20
+
+query T
+EXPLAIN SELECT 1 FROM ja FULL JOIN jb ON (ja.k = jb.k) = true
+----
+Nested Loop Full Join
+  Join Filter: ((ja.k = jb.k) = true)
+  ->  Seq Scan on ja
+  ->  Seq Scan on jb

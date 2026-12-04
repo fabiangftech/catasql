@@ -14,18 +14,19 @@ Cada fila asocia un grupo de funcionalidades del [RFC 0001](/rfcs/0001-feature-s
 | 6 | Índices | `CREATE [UNIQUE] INDEX … [WHERE] [USING]` | storage, planner | v0.1 (GIN/BRIN/HNSW después) |
 | 7 | Vistas y materialización incremental | `CREATE MATERIALIZED VIEW … WITH (refresh='incremental')` | planner, events | v0.1 vistas, v0.7 incremental |
 
-**Hoy (v0.1 paso 5):**
+**Hoy (v0.1 paso 7):**
 
 - **Tablas:** `CREATE TABLE` con `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK` y `DEFAULT`.
 - **Índices:** `CREATE [UNIQUE] INDEX` (B-tree; todavía sin `WHERE`, `DESC` ni claves con expresiones), `DROP TABLE` y `DROP INDEX`.
 - **Escrituras:** `INSERT … VALUES | DEFAULT VALUES`, `UPDATE … SET … WHERE`, `DELETE … WHERE`.
-- **Consultas:** `SELECT` de una sola tabla con expresiones escalares:
-  - aritmética y `||`;
-  - comparaciones, `AND`/`OR`/`NOT`;
-  - `IS [NOT] NULL`, `IN (…)`, `BETWEEN`;
-  - casts.
+- **Consultas:** `SELECT` con:
+  - joins inner, `LEFT`, `RIGHT`, `FULL` y cross, con `ON` o `USING`, y alias de tablas;
+  - `GROUP BY`, `HAVING`, `count`/`sum`/`avg`/`min`/`max`/`bool_and`/`bool_or` con `DISTINCT` y `FILTER`;
+  - `DISTINCT`, `ORDER BY` (`NULLS FIRST/LAST`), `LIMIT`/`OFFSET`/`FETCH FIRST`;
+  - expresiones escalares: aritmética, `||`, comparaciones, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IN (…)`, `BETWEEN`, `COALESCE`, casts.
+- **`EXPLAIN [ANALYZE]`** con el formato de texto de PostgreSQL. → [Procesamiento de consultas](/es/architecture/query.md)
 
-Las foreign keys, `RETURNING`, `ON CONFLICT`, los joins, el ordenamiento y las agregaciones aún no están soportados (`0A000`).
+Las foreign keys, `RETURNING`, `ON CONFLICT`, las subconsultas, `WITH`, las operaciones de conjuntos y las funciones de ventana aún no están soportadas (`0A000`).
 
 ## II. Transacciones y concurrencia
 

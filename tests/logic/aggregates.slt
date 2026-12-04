@@ -1,0 +1,141 @@
+# Aggregates, GROUP BY, HAVING, DISTINCT (v0.1 step 7).
+
+statement ok
+CREATE TABLE sales (id INT PRIMARY KEY, region TEXT, product TEXT, qty INT, price DOUBLE PRECISION)
+
+statement ok
+INSERT INTO sales VALUES (1, 'north', 'pen', 10, 1.5), (2, 'north', 'ink', 3, 4.0), (3, 'south', 'pen', 7, 1.5), (4, 'south', 'pen', NULL, 2.0), (5, NULL, 'cap', 1, NULL)
+
+query IIIIR
+SELECT count(*), count(qty), sum(qty), max(qty), avg(qty) FROM sales
+----
+5 4 21 10 5.25
+
+query TII rowsort
+SELECT region, count(*), sum(qty) FROM sales GROUP BY region
+----
+NULL 1 1
+north 2 13
+south 2 7
+
+# An empty input still gives one row without GROUP BY, none with it.
+query IIT
+SELECT count(*), sum(qty), min(product) FROM sales WHERE id > 100
+----
+0 NULL NULL
+
+query TI
+SELECT region, count(*) FROM sales WHERE id > 100 GROUP BY region
+----
+
+query TI rowsort
+SELECT region, sum(qty) FROM sales GROUP BY region HAVING sum(qty) > 5
+----
+north 13
+south 7
+
+query TI rowsort
+SELECT region, count(*) FROM sales GROUP BY 1 HAVING count(*) > 1
+----
+north 2
+south 2
+
+query TI
+SELECT product AS p, count(DISTINCT region) FROM sales GROUP BY p ORDER BY p
+----
+cap 0
+ink 1
+pen 2
+
+# Expressions over keys and aggregates.
+query TIR rowsort
+SELECT region || '!', sum(qty) * 2, sum(qty * price) FROM sales WHERE region IS NOT NULL GROUP BY region
+----
+north! 26 27
+south! 14 10.5
+
+query TT rowsort
+SELECT product, bool_and(qty > 2) FROM sales GROUP BY product
+----
+cap f
+ink t
+pen t
+
+query I
+SELECT count(*) FILTER (WHERE qty > 5) FROM sales
+----
+2
+
+query I
+SELECT COALESCE(sum(qty), 0) FROM sales WHERE id > 100
+----
+0
+
+query T
+SELECT min(product) FROM sales
+----
+cap
+
+# Two group keys; NULL is a group of its own.
+query TTI rowsort
+SELECT region, product, count(*) FROM sales GROUP BY region, product
+----
+NULL cap 1
+north ink 1
+north pen 1
+south pen 2
+
+# DISTINCT
+query T rowsort
+SELECT DISTINCT product FROM sales
+----
+cap
+ink
+pen
+
+query TT rowsort
+SELECT DISTINCT region, product FROM sales WHERE product = 'pen'
+----
+north pen
+south pen
+
+# Aggregates without FROM.
+query II
+SELECT count(*), sum(3)
+----
+1 3
+
+# Overflow is an error, not a wrap.
+statement ok
+CREATE TABLE big (id INT PRIMARY KEY, v BIGINT)
+
+statement ok
+INSERT INTO big VALUES (1, 9223372036854775807), (2, 1)
+
+statement error (22003)
+SELECT sum(v) FROM big
+
+# Errors.
+statement error column "sales.qty" must appear in the GROUP BY clause or be used in an aggregate function
+SELECT region, qty FROM sales GROUP BY region
+
+statement error (42803)
+SELECT * FROM sales GROUP BY region
+
+statement error (42803)
+SELECT id FROM sales WHERE count(*) > 1
+
+statement error aggregate function calls cannot be nested
+SELECT sum(count(*)) FROM sales
+
+statement error (42883)
+SELECT sum(product) FROM sales
+
+statement error (42883)
+SELECT avg(region) FROM sales
+
+statement error (42P10)
+SELECT region FROM sales GROUP BY 3
+
+statement error (0A000)
+SELECT count(*) OVER () FROM sales

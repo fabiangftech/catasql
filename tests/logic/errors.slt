@@ -80,10 +80,13 @@ statement error (0A000)
 CREATE TABLE fkey (a DOUBLE PRECISION PRIMARY KEY)
 
 statement error (0A000)
-SELECT * FROM t ORDER BY id
+SELECT * FROM (SELECT 1) AS sub
 
 statement error (0A000)
-SELECT * FROM t AS a JOIN t AS b ON a.id = b.id
+SELECT 1 UNION SELECT 2
+
+statement error (0A000)
+WITH x AS (SELECT 1) SELECT * FROM x
 
 statement error (0A000)
 SELECT * FROM t WHERE id IN (SELECT 1)

@@ -10,6 +10,7 @@
 //! The pgwire server (step 4) drives the same [`Session`].
 
 mod exec;
+mod query;
 mod settings;
 
 use std::sync::Arc;

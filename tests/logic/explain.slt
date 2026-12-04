@@ -1,0 +1,154 @@
+# EXPLAIN and EXPLAIN ANALYZE (v0.1 step 7): PostgreSQL's text layout,
+# without costs. ANALYZE adds the actual rows of each node.
+
+statement ok
+CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, country TEXT)
+
+statement ok
+CREATE TABLE orders (id INT PRIMARY KEY, customer INT, total BIGINT)
+
+statement ok
+CREATE INDEX orders_customer ON orders (customer)
+
+statement ok
+INSERT INTO customers VALUES (1, 'ana', 'CL'), (2, 'bo', 'AR')
+
+statement ok
+INSERT INTO orders VALUES (10, 1, 100), (11, 1, 50), (12, 2, 70)
+
+# Primary key and index lookups; the index condition is not repeated.
+query T
+EXPLAIN SELECT * FROM customers WHERE id = 1 AND name <> 'x'
+----
+Index Scan using customers_pkey on customers
+  Index Cond: (id = 1)
+  Filter: (name <> 'x'::text)
+
+query T
+EXPLAIN SELECT * FROM orders WHERE customer = 2
+----
+Index Scan using orders_customer on orders
+  Index Cond: (customer = 2)
+
+query T
+EXPLAIN SELECT * FROM customers WHERE id = NULL
+----
+Result
+  One-Time Filter: false
+
+# WHERE conditions go down into each table's scan; the equality becomes
+# the hash condition.
+query T
+EXPLAIN SELECT o.total FROM customers c JOIN orders o ON o.customer = c.id WHERE c.country = 'CL' AND o.total > 10
+----
+Hash Join
+  Hash Cond: (c.id = o.customer)
+  ->  Seq Scan on customers c
+        Filter: (c.country = 'CL'::text)
+  ->  Hash
+        ->  Seq Scan on orders o
+              Filter: (o.total > 10)
+
+# …but not below an outer join that NULL-extends the table.
+query T
+EXPLAIN SELECT c.name FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE o.total IS NULL
+----
+Hash Left Join
+  Hash Cond: (c.id = o.customer)
+  Filter: (o.total IS NULL)
+  ->  Seq Scan on customers c
+  ->  Hash
+        ->  Seq Scan on orders o
+
+query T
+EXPLAIN SELECT a.id FROM customers a, customers b WHERE a.id < b.id
+----
+Nested Loop
+  Join Filter: (a.id < b.id)
+  ->  Seq Scan on customers a
+  ->  Seq Scan on customers b
+
+query T
+EXPLAIN SELECT c.name, count(*) FROM customers c LEFT JOIN orders o ON o.customer = c.id GROUP BY c.name HAVING count(*) > 1 ORDER BY 2 DESC LIMIT 5
+----
+Limit
+  ->  Sort
+        Sort Key: count(*) DESC
+        ->  HashAggregate
+              Group Key: c.name
+              Filter: (count(*) > 1)
+              ->  Hash Left Join
+                    Hash Cond: (c.id = o.customer)
+                    ->  Seq Scan on customers c
+                    ->  Hash
+                          ->  Seq Scan on orders o
+
+query T
+EXPLAIN ANALYZE SELECT c.name, count(*) FROM customers c LEFT JOIN orders o ON o.customer = c.id GROUP BY c.name HAVING count(*) > 1
+----
+HashAggregate  (actual rows=1 loops=1)
+  Group Key: c.name
+  Filter: (count(*) > 1)
+  Rows Removed by Filter: 1
+  ->  Hash Left Join  (actual rows=3 loops=1)
+        Hash Cond: (c.id = o.customer)
+        ->  Seq Scan on customers c  (actual rows=2 loops=1)
+        ->  Hash
+              ->  Seq Scan on orders o  (actual rows=3 loops=1)
+
+query T
+EXPLAIN (ANALYZE, COSTS OFF) SELECT DISTINCT country FROM customers
+----
+Unique  (actual rows=2 loops=1)
+  ->  Seq Scan on customers  (actual rows=2 loops=1)
+
+query T
+EXPLAIN SELECT count(*), max(total) FROM orders
+----
+Aggregate
+  ->  Seq Scan on orders
+
+query T
+EXPLAIN UPDATE orders SET total = 0 WHERE id = 10
+----
+Update on orders
+  ->  Index Scan using orders_pkey on orders
+        Index Cond: (id = 10)
+
+query T
+EXPLAIN DELETE FROM orders WHERE total > 60
+----
+Delete on orders
+  ->  Seq Scan on orders
+        Filter: (total > 60)
+
+# EXPLAIN without ANALYZE does not run the statement.
+query I
+SELECT count(*) FROM orders WHERE total = 0
+----
+0
+
+statement error (0A000)
+EXPLAIN ANALYZE DELETE FROM orders
+
+statement error (42601)
+EXPLAIN (NOPE) SELECT 1
+
+statement error (42601)
+EXPLAIN CREATE TABLE x (a INT PRIMARY KEY)
+
+# A constant false WHERE reads nothing.
+query T
+EXPLAIN SELECT * FROM customers c JOIN orders o ON o.customer = c.id WHERE false
+----
+Hash Join
+  Hash Cond: (c.id = o.customer)
+  ->  Result
+        One-Time Filter: false
+  ->  Hash
+        ->  Seq Scan on orders o
+
+query I
+SELECT count(*) FROM customers c RIGHT JOIN orders o ON o.customer = c.id WHERE 1 = 1
+----
+3

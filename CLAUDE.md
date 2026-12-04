@@ -66,14 +66,22 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `executor/src/settings.rs`: `Level`/`TxnModes`. `BEGIN`/`SET TRANSACTION`/`SET SESSION CHARACTERISTICS`/`default_transaction_isolation`/`default_transaction_read_only`; `25001` if the level changes after the first query; `READ ONLY` → `25006`.
   - Tests: `tests/isolation/serializable.slt` (Hermitage at SERIALIZABLE: everything prevented); `tests/integration/tests/serializable.rs` (8-thread write skew; the REPEATABLE READ variant is `#[ignore]`d and shows the anomaly).
 
-The other crates are documented stubs. Next: step 7 (joins, aggregates, `ORDER BY`, `EXPLAIN`).
+- Step 7 (joins, aggregates, `EXPLAIN`) is done (design: `docs/en/architecture/query.md`):
+  - `planner/src/node.rs`: the `SELECT` operator tree (`Node`: Scan, HashJoin, NestedLoop, Aggregate, Filter, Project, Distinct, Sort, Limit). A join's row is left ++ right; column positions are global across the `FROM` clause.
+  - `planner/src/query.rs`: `SELECT` binding. Left-deep joins in `FROM` order, `WHERE` pushdown that respects outer joins, equalities become hash keys. Aggregates and `GROUP BY` expressions are rewritten to marker identifiers in the AST before binding, so other column references give `42803`.
+  - `planner/src/explain.rs`: PostgreSQL text layout without costs; filters folded into the node below; `ANALYZE` counts rows per node in preorder.
+  - `executor/src/query.rs`: materializing executor (`Runner`).
+  - Tests: `tests/logic/{joins,aggregates,order,explain,joinmethods}.slt`; a wire test for typed aggregates, parameters in joins/`LIMIT` and `EXPLAIN`.
+
+The other crates are documented stubs. Next: step 8 (roles + `GRANT`), then step 9 (pgbench + go-tpc baseline on AWS).
 
 **Known limitations, intentional for now:**
 
 - A writer that PostgreSQL would block instead continues and fails with `40001` at COMMIT.
 - SERIALIZABLE is backward validation, not SSI: a writer whose read was overwritten by an earlier commit always fails, even without a cycle, and full scans conflict per table. More retries than PostgreSQL, same guarantee. `DEFERRABLE` is not parsed by sqlparser.
 - The catalog is postcard-encoded with no format version: data directories from before step 5 cannot be read (pre-release, no migration).
-- No foreign keys, `RETURNING`, `ON CONFLICT`, `ALTER TABLE`, joins, `ORDER BY` or aggregates yet. Float columns cannot be keys or indexed.
+- No foreign keys, `RETURNING`, `ON CONFLICT`, `ALTER TABLE`, subqueries, `WITH`, set operations or window functions yet. Float columns cannot be keys or indexed.
+- No `numeric` type: `sum(bigint)` returns `bigint` and `avg(int)` returns `double precision`. Text sorts by bytes (C collation). No join reordering and no cost model; every operator materializes its rows.
 - On fjall, `DeleteRange` is expanded into point deletes.
 - After a failed fsync the manager refuses all further commits until the process restarts.
 - pgwire reports the SCRAM failure as `user ""` (it takes the name from the SCRAM message, which libpq leaves empty).
@@ -96,6 +104,7 @@ cargo test -p catasql-storage                       # one crate
 cargo test -p catasql-storage codec::tests::roundtrip   # one test
 cargo test -p catasql-tests --test mvcc_storage     # one integration test file
 cargo test -p catasql-tests --test logic             # SQL logic tests (tests/logic/*.slt, tests/isolation/*.slt)
+CARGO_INCREMENTAL=0 cargo test --workspace            # when disk is short: target/ stays under 1 GB
 cargo test -p catasql-tests --test serializable -- --nocapture --include-ignored   # write skew: SERIALIZABLE vs REPEATABLE READ
 CATASQL_CRASH_CYCLES=30 CATASQL_SEED=7 cargo test -p catasql-tests --test crash -- --nocapture   # kill -9 durability
 cargo clippy --workspace --all-targets -- -D warnings

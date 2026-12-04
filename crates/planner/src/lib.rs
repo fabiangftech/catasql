@@ -2,22 +2,33 @@
 //!
 //! Covers DDL (`CREATE TABLE` with `PRIMARY KEY`/`UNIQUE`/`CHECK`/`DEFAULT`,
 //! `CREATE INDEX`, `DROP TABLE`/`INDEX`), `INSERT … VALUES`, `UPDATE`,
-//! `DELETE` and single-table `SELECT` with typed scalar expressions
-//! ([`Expr`]). The access path is a primary key lookup, an index lookup on
-//! the leading index columns fixed by `col = constant`, or a full scan; the
-//! filter is always re-applied. Joins, ordering and aggregates arrive in
-//! v0.1 step 7. Anything else returns `0A000`.
+//! `DELETE`, `SELECT` and `EXPLAIN`.
+//!
+//! - Scalar expressions are typed [`Expr`]s.
+//! - A table is read by primary key lookup, by index lookup on the leading
+//!   index columns fixed by `col = constant`, or by a full scan; the filter
+//!   is always re-applied.
+//! - `SELECT` becomes a tree of [`Node`]s: scans, hash and nested-loop
+//!   joins (inner, left, right, full), aggregation, `DISTINCT`, sorting and
+//!   `LIMIT` (see `query.rs`).
+//!
+//! Anything else returns `0A000`.
 
 mod bind;
+mod explain;
 mod expr;
 mod literal;
+mod node;
 mod params;
+mod query;
 
 use catasql_catalog::{DataType, IndexDef, TableDef, TableSpec, Value};
 use catasql_core::Result;
 use catasql_parser::ast::Statement;
 
-pub use expr::{ArithOp, CmpOp, EvalContext, Expr, NoSession, SessionFn};
+pub use explain::explain;
+pub use expr::{ArithOp, CmpOp, EvalContext, Expr, NoSession, SessionFn, compare};
+pub use node::{AggFunc, Aggregate, JoinKind, Node, SortKey};
 
 /// Read access to the catalog, as seen by the current transaction.
 pub trait CatalogReader {
@@ -64,6 +75,11 @@ pub enum Plan {
         scan: Scan,
     },
     Select(SelectPlan),
+    /// `EXPLAIN [ANALYZE] <statement>`.
+    Explain {
+        plan: Box<Plan>,
+        analyze: bool,
+    },
 }
 
 /// A `CHECK` constraint bound to its table's columns.
@@ -95,28 +111,15 @@ pub enum Access {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Source {
-    Table(Box<Scan>),
-    /// `SELECT …` without FROM: one row, if `filter` holds.
-    One {
-        filter: Option<Expr>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct SelectPlan {
-    pub source: Source,
-    /// Column name and expression over the source row.
-    pub output: Vec<(String, Expr)>,
+    pub root: Node,
+    /// Name and type of each result column.
+    pub columns: Vec<(String, DataType)>,
 }
 
-impl SelectPlan {
-    pub fn columns(&self) -> Vec<(String, DataType)> {
-        self.output
-            .iter()
-            .map(|(n, e)| (n.clone(), e.data_type()))
-            .collect()
-    }
+/// The single result column of `EXPLAIN`.
+pub fn explain_columns() -> Vec<(String, DataType)> {
+    vec![("QUERY PLAN".to_owned(), DataType::Text)]
 }
 
 /// What Describe reports for a statement.
@@ -155,7 +158,8 @@ pub fn describe(
     let mut params = params::Params::infer(declared);
     let plan = bind::statement(stmt, catalog, &mut params)?;
     let columns = match &plan {
-        Plan::Select(s) => Some(s.columns()),
+        Plan::Select(s) => Some(s.columns.clone()),
+        Plan::Explain { .. } => Some(explain_columns()),
         _ => None,
     };
     Ok(Described {

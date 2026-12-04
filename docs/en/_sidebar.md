@@ -19,6 +19,7 @@
   - [System overview](/en/architecture/)
   - [Transactions & MVCC](/en/architecture/transactions.md)
   - [Storage](/en/architecture/storage.md)
+  - [Query processing](/en/architecture/query.md)
   - [Event engine](/en/architecture/events.md)
   - [Rule engine](/en/architecture/rules.md)
   - [Workflows](/en/architecture/workflows.md)

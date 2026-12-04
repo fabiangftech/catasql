@@ -19,6 +19,7 @@
   - [Visión general del sistema](/es/architecture/)
   - [Transacciones y MVCC](/es/architecture/transactions.md)
   - [Almacenamiento](/es/architecture/storage.md)
+  - [Procesamiento de consultas](/es/architecture/query.md)
   - [Motor de eventos](/es/architecture/events.md)
   - [Motor de reglas](/es/architecture/rules.md)
   - [Workflows](/es/architecture/workflows.md)

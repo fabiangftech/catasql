@@ -4,17 +4,24 @@ use catasql_catalog::{CheckConstraint, Column, DataType, IndexDef, TableDef, Tab
 use catasql_core::{Error, Result, SqlState};
 use catasql_parser::ast::{
     self, AssignmentTarget, CharacterLength, ColumnOption, CreateIndex, CreateTable, Delete,
-    FromTable, GroupByExpr, Ident, IndexColumn, Insert, ObjectName, ObjectNamePart, ObjectType,
-    Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableConstraint,
-    TableFactor, TableObject, TableWithJoins, Update,
+    FromTable, Ident, IndexColumn, Insert, ObjectName, ObjectNamePart, ObjectType, SetExpr,
+    Statement, TableConstraint, TableFactor, TableObject, TableWithJoins, Update,
 };
 
-use crate::expr::{self, Binder, CmpOp, Columns, Expr, NoColumns, NoSession, output_name};
+use crate::expr::{self, Binder, CmpOp, Columns, Expr, NoColumns, NoSession};
 use crate::literal::unsupported;
 use crate::params::Params;
-use crate::{Access, BoundCheck, CatalogReader, Plan, Scan, SelectPlan, Source};
+use crate::{Access, BoundCheck, CatalogReader, Plan, Scan};
 
 pub(crate) fn statement(
+    stmt: &Statement,
+    catalog: &dyn CatalogReader,
+    params: &mut Params<'_>,
+) -> Result<Plan> {
+    statement_inner(stmt, catalog, params)
+}
+
+fn statement_inner(
     stmt: &Statement,
     catalog: &dyn CatalogReader,
     params: &mut Params<'_>,
@@ -33,7 +40,60 @@ pub(crate) fn statement(
         Statement::Insert(ins) => insert(ins, catalog, params),
         Statement::Update(up) => update(up, catalog, params),
         Statement::Delete(del) => delete(del, catalog, params),
-        Statement::Query(q) => select(q, catalog, params),
+        Statement::Query(q) => crate::query::select(q, catalog, params).map(Plan::Select),
+        Statement::Explain {
+            analyze,
+            statement,
+            options,
+            format,
+            query_plan: false,
+            estimate: false,
+            ..
+        } => {
+            if format.is_some() {
+                return Err(unsupported("EXPLAIN FORMAT"));
+            }
+            let mut analyze = *analyze;
+            for o in options.iter().flatten() {
+                let on = match &o.arg {
+                    None => true,
+                    Some(v) => !matches!(
+                        v.to_string().to_ascii_lowercase().as_str(),
+                        "false" | "off" | "0"
+                    ),
+                };
+                match ident(&o.name).as_str() {
+                    "analyze" => analyze = on,
+                    // Costs, buffers and timing are never printed.
+                    "costs" | "verbose" | "buffers" | "timing" | "summary" | "settings" => {}
+                    other => {
+                        return Err(Error::new(
+                            SqlState::SYNTAX_ERROR,
+                            format!("unrecognized EXPLAIN option \"{other}\""),
+                        ));
+                    }
+                }
+            }
+            let plan = match statement.as_ref() {
+                s @ (Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)) => statement_inner(s, catalog, params)?,
+                other => {
+                    return Err(Error::new(
+                        SqlState::SYNTAX_ERROR,
+                        format!("EXPLAIN cannot show `{}`", first_words(other)),
+                    ));
+                }
+            };
+            if analyze && !matches!(plan, Plan::Select(_)) {
+                return Err(unsupported("EXPLAIN ANALYZE of INSERT/UPDATE/DELETE"));
+            }
+            Ok(Plan::Explain {
+                plan: Box::new(plan),
+                analyze,
+            })
+        }
         other => Err(unsupported(&format!("statement `{}`", first_words(other)))),
     }
 }
@@ -56,7 +116,7 @@ pub(crate) fn ident(i: &Ident) -> String {
 }
 
 /// `name` or `public.name`.
-fn object_name(name: &ObjectName) -> Result<String> {
+pub(crate) fn object_name(name: &ObjectName) -> Result<String> {
     let parts: Vec<&Ident> = name
         .0
         .iter()
@@ -76,7 +136,7 @@ fn object_name(name: &ObjectName) -> Result<String> {
     }
 }
 
-fn lookup(catalog: &dyn CatalogReader, name: &str) -> Result<TableDef> {
+pub(crate) fn lookup(catalog: &dyn CatalogReader, name: &str) -> Result<TableDef> {
     catalog.table(name)?.ok_or_else(|| {
         Error::new(
             SqlState::UNDEFINED_TABLE,
@@ -242,20 +302,7 @@ fn bind_checks(table: &TableDef) -> Result<Vec<BoundCheck>> {
 }
 
 fn first_column(e: &Expr) -> Option<usize> {
-    match e {
-        Expr::Column(i, _) => Some(*i),
-        Expr::Const(..) | Expr::Session(_) => None,
-        Expr::Neg(x, _) | Expr::Not(x) => first_column(x),
-        Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => first_column(expr),
-        Expr::Arith { left, right, .. }
-        | Expr::Compare { left, right, .. }
-        | Expr::And(left, right)
-        | Expr::Or(left, right)
-        | Expr::Concat(left, right) => first_column(left).or_else(|| first_column(right)),
-        Expr::InList { expr, list, .. } => {
-            first_column(expr).or_else(|| list.iter().find_map(first_column))
-        }
-    }
+    e.columns().first().copied()
 }
 
 // ---------------------------------------------------------------- CREATE TABLE
@@ -731,113 +778,6 @@ fn delete(del: &Delete, catalog: &dyn CatalogReader, params: &mut Params<'_>) ->
     })
 }
 
-// ---------------------------------------------------------------- SELECT
-
-fn select(q: &Query, catalog: &dyn CatalogReader, params: &mut Params<'_>) -> Result<Plan> {
-    if q.with.is_some()
-        || q.order_by.is_some()
-        || q.limit_clause.is_some()
-        || q.fetch.is_some()
-        || !q.locks.is_empty()
-    {
-        return Err(unsupported("WITH / ORDER BY / LIMIT / FETCH / FOR UPDATE"));
-    }
-    let SetExpr::Select(s) = q.body.as_ref() else {
-        return Err(unsupported("set operations and VALUES as a query"));
-    };
-    let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(e, _) if e.is_empty());
-    if s.distinct.is_some() || s.having.is_some() || grouped || s.into.is_some() {
-        return Err(unsupported("DISTINCT / GROUP BY / HAVING / INTO"));
-    }
-
-    if s.from.is_empty() {
-        let mut output = Vec::with_capacity(s.projection.len());
-        for item in &s.projection {
-            let (e, alias) = match item {
-                SelectItem::UnnamedExpr(e) => (e, None),
-                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias))),
-                other => return Err(unsupported(&format!("select item `{other}` without FROM"))),
-            };
-            let bound = Binder {
-                columns: &NoColumns,
-                params,
-            }
-            .bind(e, None)?;
-            output.push((alias.unwrap_or_else(|| output_name(e)), bound));
-        }
-        let filter = match &s.selection {
-            None => None,
-            Some(w) => Some(
-                Binder {
-                    columns: &NoColumns,
-                    params,
-                }
-                .bind_predicate(w, "WHERE")?,
-            ),
-        };
-        return Ok(Plan::Select(SelectPlan {
-            source: Source::One { filter },
-            output,
-        }));
-    }
-
-    let [from] = s.from.as_slice() else {
-        return Err(unsupported("multiple FROM items"));
-    };
-    let (table, qualifier) = target_table(from, catalog)?;
-    let scope = Scope {
-        columns: &table.columns,
-        qualifier: &qualifier,
-    };
-    let all_columns = |out: &mut Vec<(String, Expr)>| {
-        for (i, c) in table.columns.iter().enumerate() {
-            out.push((c.name.clone(), Expr::Column(i, c.data_type)));
-        }
-    };
-    let mut output = Vec::new();
-    for item in &s.projection {
-        match item {
-            SelectItem::Wildcard(_) => all_columns(&mut output),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(q), _)
-                if q.0.len() == 1 =>
-            {
-                let ObjectNamePart::Identifier(qi) = &q.0[0] else {
-                    return Err(unsupported(&format!("{q}.*")));
-                };
-                if ident(qi) != qualifier {
-                    return Err(Error::new(
-                        SqlState::UNDEFINED_TABLE,
-                        format!("missing FROM-clause entry for table \"{}\"", ident(qi)),
-                    ));
-                }
-                all_columns(&mut output);
-            }
-            SelectItem::UnnamedExpr(e) => {
-                let bound = Binder {
-                    columns: &scope,
-                    params,
-                }
-                .bind(e, None)?;
-                output.push((output_name(e), bound));
-            }
-            SelectItem::ExprWithAlias { expr, alias } => {
-                let bound = Binder {
-                    columns: &scope,
-                    params,
-                }
-                .bind(expr, None)?;
-                output.push((ident(alias), bound));
-            }
-            other => return Err(unsupported(&format!("select item `{other}`"))),
-        }
-    }
-    let filter = bind_where(&table, &qualifier, s.selection.as_ref(), params)?;
-    Ok(Plan::Select(SelectPlan {
-        source: Source::Table(Box::new(scan(table, filter)?)),
-        output,
-    }))
-}
-
 // ---------------------------------------------------------------- access paths
 
 /// How an equality `column = constant` can be used for a key lookup.
@@ -876,7 +816,7 @@ fn key_value(v: Value, ty: DataType) -> KeyUse {
 /// Picks the access path for `filter`: a primary key lookup when every key
 /// column is fixed by `col = constant`, else the index with the most fixed
 /// leading columns, else a full scan. The filter is always re-applied.
-fn scan(table: TableDef, filter: Option<Expr>) -> Result<Scan> {
+pub(crate) fn scan(table: TableDef, filter: Option<Expr>) -> Result<Scan> {
     let access = match &filter {
         None => Access::Scan,
         Some(f) if f.is_constant() => {
@@ -1015,12 +955,15 @@ mod tests {
 
     fn access(sql: &str) -> Access {
         let stmt = catasql_parser::parse(sql).unwrap().remove(0);
-        match crate::plan(&stmt, &catalog()).unwrap() {
-            Plan::Select(SelectPlan {
-                source: Source::Table(scan),
-                ..
-            }) => scan.access,
-            other => panic!("unexpected plan {other:?}"),
+        let Plan::Select(plan) = crate::plan(&stmt, &catalog()).unwrap() else {
+            panic!("not a SELECT");
+        };
+        let mut node = &plan.root;
+        loop {
+            match node {
+                crate::Node::Scan { scan, .. } => return scan.access.clone(),
+                other => node = other.children()[0],
+            }
         }
     }
 

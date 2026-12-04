@@ -1,0 +1,186 @@
+# Joins (v0.1 step 7): inner, left, right, full, cross, USING, aliases,
+# and WHERE pushdown that must not change outer-join results.
+
+statement ok
+CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL, country TEXT)
+
+statement ok
+CREATE TABLE orders (id INT PRIMARY KEY, customer INT, total BIGINT)
+
+statement ok
+INSERT INTO customers VALUES (1, 'ana', 'CL'), (2, 'bo', 'AR'), (3, 'cy', NULL)
+
+statement ok
+INSERT INTO orders VALUES (10, 1, 100), (11, 1, 50), (12, 2, 70), (13, NULL, 5), (14, 9, 1)
+
+query TI rowsort
+SELECT c.name, o.total FROM customers c JOIN orders o ON o.customer = c.id
+----
+ana 100
+ana 50
+bo 70
+
+# Comma join with the condition in WHERE gives the same result.
+query TI rowsort
+SELECT name, total FROM customers, orders WHERE customer = customers.id
+----
+ana 100
+ana 50
+bo 70
+
+query TI rowsort
+SELECT c.name, o.total FROM customers c LEFT JOIN orders o ON o.customer = c.id
+----
+ana 100
+ana 50
+bo 70
+cy NULL
+
+query TI rowsort
+SELECT c.name, o.total FROM customers c RIGHT JOIN orders o ON o.customer = c.id
+----
+NULL 1
+NULL 5
+ana 100
+ana 50
+bo 70
+
+query TII rowsort
+SELECT c.name, o.id, o.total FROM customers c FULL JOIN orders o ON o.customer = c.id
+----
+NULL 13 5
+NULL 14 1
+ana 10 100
+ana 11 50
+bo 12 70
+cy NULL NULL
+
+# A WHERE condition on the NULL-extended side filters after the join…
+query TI rowsort
+SELECT c.name, o.total FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE o.total IS NULL
+----
+cy NULL
+
+# …while the same condition in ON only limits what matches.
+query TI rowsort
+SELECT c.name, o.total FROM customers c LEFT JOIN orders o ON o.customer = c.id AND o.total > 60
+----
+ana 100
+bo 70
+cy NULL
+
+# ON conditions on the preserved side do not drop rows of a LEFT JOIN.
+query TI rowsort
+SELECT c.name, o.total FROM customers c LEFT JOIN orders o ON o.customer = c.id AND c.country = 'CL'
+----
+ana 100
+ana 50
+bo NULL
+cy NULL
+
+query TI rowsort
+SELECT c.name, o.total FROM customers c RIGHT JOIN orders o ON o.customer = c.id WHERE c.name IS NULL
+----
+NULL 1
+NULL 5
+
+# Non-equi join conditions use a nested loop.
+query II rowsort
+SELECT a.id, b.id FROM customers a JOIN customers b ON a.id < b.id
+----
+1 2
+1 3
+2 3
+
+query I
+SELECT count(*) FROM customers CROSS JOIN orders
+----
+15
+
+# USING merges the join column: * lists it once, first.
+statement ok
+CREATE TABLE addresses (id INT PRIMARY KEY, city TEXT)
+
+statement ok
+INSERT INTO addresses VALUES (1, 'Santiago'), (3, 'Lima')
+
+query ITTT rowsort
+SELECT * FROM customers JOIN addresses USING (id)
+----
+1 ana CL Santiago
+3 cy NULL Lima
+
+query IT rowsort
+SELECT id, city FROM customers LEFT JOIN addresses USING (id)
+----
+1 Santiago
+2 NULL
+3 Lima
+
+query ITT rowsort
+SELECT customers.*, a.city FROM customers JOIN addresses a ON a.id = customers.id WHERE a.city <> 'Lima'
+----
+1 ana CL Santiago
+
+# Three tables.
+query TIT rowsort
+SELECT c.name, o.total, a.city FROM orders o JOIN customers c ON c.id = o.customer LEFT JOIN addresses a ON a.id = c.id
+----
+ana 100 Santiago
+ana 50 Santiago
+bo 70 NULL
+
+# NULL keys never match.
+statement ok
+CREATE TABLE n1 (id INT PRIMARY KEY, k INT)
+
+statement ok
+CREATE TABLE n2 (id INT PRIMARY KEY, k INT)
+
+statement ok
+INSERT INTO n1 VALUES (1, NULL), (2, 2)
+
+statement ok
+INSERT INTO n2 VALUES (1, NULL), (2, 2)
+
+query II
+SELECT n1.id, n2.id FROM n1 JOIN n2 ON n1.k = n2.k
+----
+2 2
+
+# Integer keys of different widths match; an int/float equality still works
+# (as a nested loop).
+statement ok
+CREATE TABLE f (id BIGINT PRIMARY KEY, x DOUBLE PRECISION)
+
+statement ok
+INSERT INTO f VALUES (2, 2.0), (3, 3.5)
+
+query II
+SELECT n1.id, f.id FROM n1 JOIN f ON f.id = n1.k
+----
+2 2
+
+query I
+SELECT f.id FROM n1 JOIN f ON f.x = n1.k
+----
+2
+
+# Errors.
+statement error column reference "id" is ambiguous
+SELECT id FROM customers, orders
+
+statement error (42P01)
+SELECT x.id FROM customers c
+
+statement error table name "customers" specified more than once
+SELECT 1 FROM customers, customers
+
+statement error (42703)
+SELECT 1 FROM customers JOIN orders USING (nope)
+
+statement error (0A000)
+SELECT 1 FROM customers NATURAL JOIN orders
+
+statement error (42804)
+SELECT 1 FROM customers c JOIN orders o ON o.customer

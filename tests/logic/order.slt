@@ -1,0 +1,143 @@
+# ORDER BY, LIMIT/OFFSET, FETCH FIRST (v0.1 step 7). Text sorts by bytes
+# (C collation).
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, name TEXT, score INT)
+
+statement ok
+INSERT INTO t VALUES (1, 'b', 30), (2, 'a', NULL), (3, 'C', 10), (4, 'a', 20), (5, 'c', 30)
+
+query IT
+SELECT id, name FROM t ORDER BY name, id
+----
+3 C
+2 a
+4 a
+1 b
+5 c
+
+# NULLs sort last ascending and first descending, unless told otherwise.
+query II
+SELECT id, score FROM t ORDER BY score, id
+----
+3 10
+4 20
+1 30
+5 30
+2 NULL
+
+query II
+SELECT id, score FROM t ORDER BY score DESC, id
+----
+2 NULL
+1 30
+5 30
+4 20
+3 10
+
+query II
+SELECT id, score FROM t ORDER BY score DESC NULLS LAST, id DESC
+----
+5 30
+1 30
+4 20
+3 10
+2 NULL
+
+query II
+SELECT id, score FROM t ORDER BY score NULLS FIRST, id
+----
+2 NULL
+3 10
+4 20
+1 30
+5 30
+
+# By position, by output alias, and by an expression not in the list.
+query IT
+SELECT id, name AS n FROM t ORDER BY 2 DESC, 1
+----
+5 c
+1 b
+2 a
+4 a
+3 C
+
+query I
+SELECT id AS key FROM t ORDER BY key DESC
+----
+5
+4
+3
+2
+1
+
+query T
+SELECT name FROM t ORDER BY score * -1, id
+----
+b
+c
+a
+C
+a
+
+query I
+SELECT id FROM t ORDER BY id LIMIT 2
+----
+1
+2
+
+query I
+SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 3
+----
+4
+5
+
+query I
+SELECT id FROM t ORDER BY id OFFSET 4
+----
+5
+
+query I
+SELECT id FROM t ORDER BY id DESC FETCH FIRST 2 ROWS ONLY
+----
+5
+4
+
+query I
+SELECT id FROM t ORDER BY id LIMIT ALL OFFSET 4
+----
+5
+
+query I
+SELECT id FROM t ORDER BY id LIMIT 0
+----
+
+# Sorting grouped and distinct results.
+query TI
+SELECT name, count(*) FROM t GROUP BY name ORDER BY count(*) DESC, name
+----
+a 2
+C 1
+b 1
+c 1
+
+query T
+SELECT DISTINCT name FROM t ORDER BY name DESC
+----
+c
+b
+a
+C
+
+statement error (42P10)
+SELECT DISTINCT name FROM t ORDER BY id
+
+statement error (42P10)
+SELECT id FROM t ORDER BY 3
+
+statement error (2201W)
+SELECT id FROM t LIMIT -1
+
+statement error (2201X)
+SELECT id FROM t OFFSET -1

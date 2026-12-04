@@ -14,18 +14,19 @@ Each row maps a feature group from [RFC 0001](/rfcs/0001-feature-specification.m
 | 6 | Indexes | `CREATE [UNIQUE] INDEX … [WHERE] [USING]` | storage, planner | v0.1 (GIN/BRIN/HNSW later) |
 | 7 | Views & incremental materialization | `CREATE MATERIALIZED VIEW … WITH (refresh='incremental')` | planner, events | v0.1 views, v0.7 incremental |
 
-**Today (v0.1 step 5):**
+**Today (v0.1 step 7):**
 
 - **Tables:** `CREATE TABLE` with `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK` and `DEFAULT`.
 - **Indexes:** `CREATE [UNIQUE] INDEX` (B-tree; no `WHERE`, `DESC` or expression keys yet), `DROP TABLE` and `DROP INDEX`.
 - **Writes:** `INSERT … VALUES | DEFAULT VALUES`, `UPDATE … SET … WHERE`, `DELETE … WHERE`.
-- **Queries:** single-table `SELECT` with scalar expressions:
-  - arithmetic and `||`;
-  - comparisons, `AND`/`OR`/`NOT`;
-  - `IS [NOT] NULL`, `IN (…)`, `BETWEEN`;
-  - casts.
+- **Queries:** `SELECT` with:
+  - inner, `LEFT`, `RIGHT`, `FULL` and cross joins, `ON` or `USING`, table aliases;
+  - `GROUP BY`, `HAVING`, `count`/`sum`/`avg`/`min`/`max`/`bool_and`/`bool_or` with `DISTINCT` and `FILTER`;
+  - `DISTINCT`, `ORDER BY` (`NULLS FIRST/LAST`), `LIMIT`/`OFFSET`/`FETCH FIRST`;
+  - scalar expressions: arithmetic, `||`, comparisons, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IN (…)`, `BETWEEN`, `COALESCE`, casts.
+- **`EXPLAIN [ANALYZE]`** in PostgreSQL's text layout. → [Query processing](/en/architecture/query.md)
 
-Foreign keys, `RETURNING`, `ON CONFLICT`, joins, ordering and aggregates are not supported yet (`0A000`).
+Foreign keys, `RETURNING`, `ON CONFLICT`, subqueries, `WITH`, set operations and window functions are not supported yet (`0A000`).
 
 ## II. Transactions and concurrency
 

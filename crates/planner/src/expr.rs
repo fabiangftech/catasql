@@ -105,12 +105,14 @@ pub enum Expr {
         to: DataType,
         column: Option<String>,
     },
+    /// First non-NULL argument.
+    Coalesce(Vec<Expr>, DataType),
 }
 
 impl Expr {
     pub fn data_type(&self) -> DataType {
         match self {
-            Expr::Const(_, t) | Expr::Column(_, t) | Expr::Neg(_, t) => *t,
+            Expr::Const(_, t) | Expr::Column(_, t) | Expr::Neg(_, t) | Expr::Coalesce(_, t) => *t,
             Expr::Arith { ty, .. } => *ty,
             Expr::Cast { to, .. } => *to,
             Expr::Session(_) | Expr::Concat(..) => DataType::Text,
@@ -139,6 +141,165 @@ impl Expr {
             Expr::InList { expr, list, .. } => {
                 expr.is_constant() && list.iter().all(Expr::is_constant)
             }
+            Expr::Coalesce(args, _) => args.iter().all(Expr::is_constant),
+        }
+    }
+
+    /// Direct sub-expressions.
+    fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Const(..) | Expr::Column(..) | Expr::Session(_) => Vec::new(),
+            Expr::Neg(e, _) | Expr::Not(e) => vec![e],
+            Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => vec![expr],
+            Expr::Arith { left, right, .. }
+            | Expr::Compare { left, right, .. }
+            | Expr::And(left, right)
+            | Expr::Or(left, right)
+            | Expr::Concat(left, right) => vec![left, right],
+            Expr::InList { expr, list, .. } => {
+                let mut v = vec![expr.as_ref()];
+                v.extend(list);
+                v
+            }
+            Expr::Coalesce(args, _) => args.iter().collect(),
+        }
+    }
+
+    /// Positions of every column the expression reads.
+    pub fn columns(&self) -> std::collections::BTreeSet<usize> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stack = vec![self];
+        while let Some(e) = stack.pop() {
+            if let Expr::Column(i, _) = e {
+                out.insert(*i);
+            }
+            stack.extend(e.children());
+        }
+        out
+    }
+
+    /// The same expression with every column position replaced by `f(pos)`.
+    pub fn map_columns(&self, f: &dyn Fn(usize) -> usize) -> Expr {
+        let m = |e: &Expr| Box::new(e.map_columns(f));
+        match self {
+            Expr::Column(i, t) => Expr::Column(f(*i), *t),
+            Expr::Const(..) | Expr::Session(_) => self.clone(),
+            Expr::Neg(e, t) => Expr::Neg(m(e), *t),
+            Expr::Not(e) => Expr::Not(m(e)),
+            Expr::Arith {
+                op,
+                left,
+                right,
+                ty,
+            } => Expr::Arith {
+                op: *op,
+                left: m(left),
+                right: m(right),
+                ty: *ty,
+            },
+            Expr::Compare { op, left, right } => Expr::Compare {
+                op: *op,
+                left: m(left),
+                right: m(right),
+            },
+            Expr::And(l, r) => Expr::And(m(l), m(r)),
+            Expr::Or(l, r) => Expr::Or(m(l), m(r)),
+            Expr::IsNull { expr, negated } => Expr::IsNull {
+                expr: m(expr),
+                negated: *negated,
+            },
+            Expr::Concat(l, r) => Expr::Concat(m(l), m(r)),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => Expr::InList {
+                expr: m(expr),
+                list: list.iter().map(|e| e.map_columns(f)).collect(),
+                negated: *negated,
+            },
+            Expr::Cast { expr, to, column } => Expr::Cast {
+                expr: m(expr),
+                to: *to,
+                column: column.clone(),
+            },
+            Expr::Coalesce(args, t) => {
+                Expr::Coalesce(args.iter().map(|e| e.map_columns(f)).collect(), *t)
+            }
+        }
+    }
+
+    /// Joins `terms` with AND (`None` if empty).
+    pub fn and_all(terms: Vec<Expr>) -> Option<Expr> {
+        terms
+            .into_iter()
+            .reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
+    }
+
+    /// PostgreSQL-style text for `EXPLAIN`; `names[i]` names column `i`.
+    pub fn render(&self, names: &[String]) -> String {
+        let r = |e: &Expr| e.render(names);
+        match self {
+            Expr::Const(v, t) => match v {
+                Value::Null => "NULL".into(),
+                Value::Text(s) => format!("'{}'::{}", s.replace('\'', "''"), type_label(*t)),
+                Value::Bool(b) => b.to_string(),
+                other => other.to_string(),
+            },
+            Expr::Column(i, _) => names.get(*i).cloned().unwrap_or_else(|| format!("${i}")),
+            Expr::Session(f) => match f {
+                SessionFn::Version => "version()".into(),
+                SessionFn::CurrentDatabase => "current_database()".into(),
+                SessionFn::CurrentSchema => "current_schema()".into(),
+                SessionFn::CurrentUser => "CURRENT_USER".into(),
+            },
+            Expr::Neg(e, _) => format!("(- {})", r(e)),
+            Expr::Not(e) => format!("(NOT {})", r(e)),
+            Expr::Arith {
+                op, left, right, ..
+            } => {
+                let sym = match op {
+                    ArithOp::Add => "+",
+                    ArithOp::Sub => "-",
+                    ArithOp::Mul => "*",
+                    ArithOp::Div => "/",
+                    ArithOp::Mod => "%",
+                };
+                format!("({} {sym} {})", r(left), r(right))
+            }
+            Expr::Compare { op, left, right } => {
+                format!("({} {} {})", r(left), cmp_symbol(*op), r(right))
+            }
+            Expr::And(..) => format!(
+                "({})",
+                self.conjuncts()
+                    .iter()
+                    .map(|e| r(e))
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            ),
+            Expr::Or(l, rr) => format!("({} OR {})", r(l), r(rr)),
+            Expr::IsNull { expr, negated } => format!(
+                "({} IS {}NULL)",
+                r(expr),
+                if *negated { "NOT " } else { "" }
+            ),
+            Expr::Concat(l, rr) => format!("({} || {})", r(l), r(rr)),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => format!(
+                "({} {}IN ({}))",
+                r(expr),
+                if *negated { "NOT " } else { "" },
+                list.iter().map(r).collect::<Vec<_>>().join(", ")
+            ),
+            Expr::Cast { expr, to, .. } => format!("({})::{}", r(expr), type_label(*to)),
+            Expr::Coalesce(args, _) => format!(
+                "COALESCE({})",
+                args.iter().map(r).collect::<Vec<_>>().join(", ")
+            ),
         }
     }
 
@@ -230,6 +391,15 @@ impl Expr {
                 }
             }
             Expr::Cast { expr, to, column } => cast(expr.eval(row, ctx)?, *to, column.as_deref())?,
+            Expr::Coalesce(args, _) => {
+                for a in args {
+                    let v = a.eval(row, ctx)?;
+                    if !v.is_null() {
+                        return Ok(v);
+                    }
+                }
+                Value::Null
+            }
         })
     }
 
@@ -406,11 +576,11 @@ fn value_type_name(v: &Value) -> &'static str {
     }
 }
 
-fn is_numeric(t: DataType) -> bool {
+pub(crate) fn is_numeric(t: DataType) -> bool {
     t.is_integer() || t == DataType::Float8
 }
 
-fn family(t: DataType) -> u8 {
+pub(crate) fn family(t: DataType) -> u8 {
     if is_numeric(t) {
         0
     } else if t.is_string() {
@@ -420,7 +590,7 @@ fn family(t: DataType) -> u8 {
     }
 }
 
-fn wider(a: DataType, b: DataType) -> DataType {
+pub(crate) fn wider(a: DataType, b: DataType) -> DataType {
     let rank = |t: DataType| match t {
         DataType::Int2 => 0,
         DataType::Int4 => 1,
@@ -437,7 +607,7 @@ fn wider(a: DataType, b: DataType) -> DataType {
 }
 
 /// PostgreSQL's display name of a type in operator errors.
-fn type_label(t: DataType) -> String {
+pub(crate) fn type_label(t: DataType) -> String {
     match t {
         DataType::Varchar(_) => "character varying".into(),
         other => other.to_string(),
@@ -717,9 +887,62 @@ impl Binder<'_, '_, '_> {
                 };
                 Bound::Typed(e)
             }
+            A::Function(f) if f.name.to_string().eq_ignore_ascii_case("coalesce") => {
+                Bound::Typed(self.coalesce(f)?)
+            }
             A::Function(f) => Bound::Typed(session_function(f)?),
             other => return Err(unsupported(&format!("expression `{other}`"))),
         })
+    }
+
+    fn coalesce(&mut self, f: &ast::Function) -> Result<Expr> {
+        let args = plain_args(f)?;
+        if args.is_empty() {
+            return Err(Error::new(
+                SqlState::SYNTAX_ERROR,
+                "COALESCE needs at least one argument",
+            ));
+        }
+        let bound: Vec<Bound> = args
+            .iter()
+            .map(|a| self.bind_inner(a))
+            .collect::<Result<_>>()?;
+        // The result type is the widest typed argument (text if none is typed).
+        let mut ty: Option<DataType> = None;
+        for t in bound.iter().filter_map(Bound::known_type) {
+            ty = Some(match ty {
+                None => t,
+                Some(prev) if family(prev) != family(t) => {
+                    return Err(Error::new(
+                        SqlState::DATATYPE_MISMATCH,
+                        format!(
+                            "COALESCE types {} and {} cannot be matched",
+                            type_label(prev),
+                            type_label(t)
+                        ),
+                    ));
+                }
+                Some(prev) if is_numeric(prev) => wider(prev, t),
+                Some(prev) => prev,
+            });
+        }
+        let ty = ty.unwrap_or(DataType::Text);
+        let args = bound
+            .into_iter()
+            .map(|b| {
+                let e = self.resolve(b, Some(ty))?;
+                Ok(if e.data_type() == ty || !is_numeric(ty) {
+                    e
+                } else {
+                    fold(Expr::Cast {
+                        expr: Box::new(e),
+                        to: ty,
+                        column: None,
+                    })?
+                })
+            })
+            .collect::<Result<_>>()?;
+        fold(Expr::Coalesce(args, ty))
     }
 
     fn compare_exprs(&mut self, l: &ast::Expr, op: CmpOp, r: &ast::Expr) -> Result<Expr> {
@@ -864,6 +1087,34 @@ pub(crate) fn assign(e: Expr, ty: DataType, column: &str) -> Result<Expr> {
     })
 }
 
+/// Names of the aggregate functions CataSQL implements.
+pub(crate) const AGGREGATES: [&str; 8] = [
+    "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
+];
+
+/// The positional arguments of a plain function call.
+pub(crate) fn plain_args(f: &ast::Function) -> Result<Vec<&ast::Expr>> {
+    match &f.args {
+        ast::FunctionArguments::None => Ok(Vec::new()),
+        ast::FunctionArguments::Subquery(_) => Err(unsupported("subquery as a function argument")),
+        ast::FunctionArguments::List(l) => {
+            if l.duplicate_treatment.is_some() || !l.clauses.is_empty() {
+                return Err(unsupported(&format!(
+                    "{} with DISTINCT or ORDER BY",
+                    f.name
+                )));
+            }
+            l.args
+                .iter()
+                .map(|a| match a {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Ok(e),
+                    other => Err(unsupported(&format!("function argument {other}"))),
+                })
+                .collect()
+        }
+    }
+}
+
 fn session_function(f: &ast::Function) -> Result<Expr> {
     let no_args = match &f.args {
         ast::FunctionArguments::None => true,
@@ -876,6 +1127,12 @@ fn session_function(f: &ast::Function) -> Result<Expr> {
         "current_database" | "pg_catalog.current_database" => SessionFn::CurrentDatabase,
         "current_schema" | "pg_catalog.current_schema" => SessionFn::CurrentSchema,
         "current_user" | "session_user" | "user" => SessionFn::CurrentUser,
+        n if AGGREGATES.contains(&n) => {
+            return Err(Error::new(
+                SqlState::new(b"42803"),
+                "aggregate functions are not allowed here",
+            ));
+        }
         _ => return Err(unsupported(&format!("function {name}()"))),
     };
     if !no_args {

@@ -10,9 +10,7 @@
 use catasql_catalog::{DataType, IndexDef, TableDef, Value};
 use catasql_core::{Error, Result, SqlState};
 use catasql_parser::ast::Statement;
-use catasql_planner::{
-    Access, BoundCheck, CatalogReader, EvalContext, Plan, Scan, SelectPlan, Source,
-};
+use catasql_planner::{Access, BoundCheck, CatalogReader, EvalContext, Plan, Scan, SelectPlan};
 use catasql_storage::{Keyspace, KvEngine};
 use catasql_transaction::Transaction;
 
@@ -69,7 +67,7 @@ pub(crate) fn run<E: KvEngine>(
     let plan = catasql_planner::plan_with_params(stmt, &TxnCatalog(txn), ctx.types, ctx.params)?;
     if ctx.read_only {
         let what = match &plan {
-            Plan::Select(_) => None,
+            Plan::Select(_) | Plan::Explain { .. } => None,
             Plan::CreateTable { .. } => Some("CREATE TABLE"),
             Plan::CreateIndex { .. } => Some("CREATE INDEX"),
             Plan::DropTable { .. } => Some("DROP TABLE"),
@@ -166,13 +164,35 @@ pub(crate) fn run<E: KvEngine>(
             Ok(count_tag("DELETE", count))
         }
         Plan::Select(plan) => select(txn, &plan, ctx),
+        Plan::Explain { plan, analyze } => {
+            let counts = match (&*plan, analyze) {
+                (Plan::Select(s), true) => {
+                    let mut runner = crate::query::Runner {
+                        txn,
+                        ctx,
+                        counts: Some(Vec::new()),
+                    };
+                    runner.rows(&s.root)?;
+                    runner.counts
+                }
+                _ => None,
+            };
+            let rows = catasql_planner::explain(&plan, counts.as_deref())
+                .into_iter()
+                .map(|line| vec![Value::Text(line)])
+                .collect();
+            Ok(Output::Rows {
+                columns: catasql_planner::explain_columns(),
+                rows,
+            })
+        }
     }
 }
 
 // ---------------------------------------------------------------- reads
 
 /// Rows of `scan`, with their keys, that satisfy its filter.
-fn fetch<E: KvEngine>(
+pub(crate) fn fetch<E: KvEngine>(
     txn: &Transaction<E>,
     scan: &Scan,
     ctx: &dyn EvalContext,
@@ -219,27 +239,14 @@ fn select<E: KvEngine>(
     plan: &SelectPlan,
     ctx: &dyn EvalContext,
 ) -> Result<Output> {
-    let source_rows: Vec<Vec<Value>> = match &plan.source {
-        Source::Table(scan) => fetch(txn, scan, ctx)?
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect(),
-        Source::One { filter } => match filter {
-            Some(f) if !f.holds(&[], ctx)? => Vec::new(),
-            _ => vec![Vec::new()],
-        },
-    };
-    let rows = source_rows
-        .iter()
-        .map(|row| {
-            plan.output
-                .iter()
-                .map(|(_, e)| e.eval(row, ctx))
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<_>>()?;
+    let rows = crate::query::Runner {
+        txn,
+        ctx,
+        counts: None,
+    }
+    .rows(&plan.root)?;
     Ok(Output::Rows {
-        columns: plan.columns(),
+        columns: plan.columns.clone(),
         rows,
     })
 }

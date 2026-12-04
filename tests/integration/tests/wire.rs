@@ -563,3 +563,74 @@ async fn serializable_prevents_write_skew_over_the_wire() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].get::<_, &str>(0), "bob");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joins_aggregates_and_explain_over_the_wire() {
+    let server = start().await;
+    let client = connect(server.port, "alice", "s3cret", "catasql")
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE authors (id INT PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE books (id INT PRIMARY KEY, author INT, pages INT);
+             INSERT INTO authors VALUES (1, 'ursula'), (2, 'octavia'), (3, 'iain');
+             INSERT INTO books VALUES (1, 1, 300), (2, 1, 250), (3, 2, 400), (4, NULL, 90)",
+        )
+        .await
+        .unwrap();
+
+    // Parameters inside a join, in HAVING and in LIMIT.
+    let stmt = client
+        .prepare(
+            "SELECT a.name, count(b.id) AS n, avg(b.pages) AS avg_pages \
+             FROM authors a LEFT JOIN books b ON b.author = a.id \
+             WHERE a.id <> $1 GROUP BY a.name HAVING count(b.id) >= $2 \
+             ORDER BY n DESC, a.name LIMIT $3",
+        )
+        .await
+        .unwrap();
+    let types: Vec<&str> = stmt.params().iter().map(|t| t.name()).collect();
+    assert_eq!(types, ["int4", "int8", "int8"]);
+    let cols: Vec<(&str, &str)> = stmt
+        .columns()
+        .iter()
+        .map(|c| (c.name(), c.type_().name()))
+        .collect();
+    assert_eq!(
+        cols,
+        [("name", "text"), ("n", "int8"), ("avg_pages", "float8")]
+    );
+
+    let rows = client.query(&stmt, &[&3i32, &0i64, &10i64]).await.unwrap();
+    let got: Vec<(String, i64, Option<f64>)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("ursula".to_owned(), 2, Some(275.0)),
+            ("octavia".to_owned(), 1, Some(400.0)),
+        ]
+    );
+    let rows = client.query(&stmt, &[&0i32, &0i64, &1i64]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+
+    // EXPLAIN returns one text column, also through the extended protocol.
+    let plan: Vec<String> = client
+        .query(
+            "EXPLAIN SELECT name FROM authors a JOIN books b ON b.author = a.id WHERE b.pages > $1",
+            &[&100i32],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(plan[0], "Hash Join");
+    assert!(
+        plan.iter().any(|l| l.contains("Filter: (b.pages > 100)")),
+        "{plan:?}"
+    );
+}
