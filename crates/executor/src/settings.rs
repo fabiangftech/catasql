@@ -9,6 +9,7 @@ use catasql_parser::ast::{
     self, Expr, Ident, ObjectName, TransactionAccessMode, TransactionIsolationLevel,
     TransactionMode,
 };
+use catasql_transaction::Isolation;
 
 use crate::Output;
 
@@ -24,6 +25,7 @@ fn defaults() -> BTreeMap<String, String> {
         ("client_encoding", "UTF8"),
         ("datestyle", "ISO, MDY"),
         ("default_transaction_isolation", "repeatable read"),
+        ("default_transaction_read_only", "off"),
         ("extra_float_digits", "1"),
         ("integer_datetimes", "on"),
         ("intervalstyle", "postgres"),
@@ -33,7 +35,6 @@ fn defaults() -> BTreeMap<String, String> {
         ("server_encoding", "UTF8"),
         ("standard_conforming_strings", "on"),
         ("timezone", "UTC"),
-        ("transaction_isolation", "repeatable read"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -93,28 +94,144 @@ fn setting_text(values: &[Expr]) -> Result<String> {
     Ok(parts.join(", "))
 }
 
-/// Isolation levels CataSQL can honour today. Snapshot isolation satisfies
-/// READ COMMITTED and REPEATABLE READ; SERIALIZABLE needs read-set
-/// validation (v0.1 step 6), so it is refused rather than silently weakened.
-pub(crate) fn check_modes(modes: &[TransactionMode]) -> Result<()> {
-    for mode in modes {
-        match mode {
-            TransactionMode::IsolationLevel(
-                TransactionIsolationLevel::ReadUncommitted
-                | TransactionIsolationLevel::ReadCommitted
-                | TransactionIsolationLevel::RepeatableRead,
+/// A PostgreSQL isolation level, as requested by the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+impl Level {
+    fn name(self) -> &'static str {
+        match self {
+            Level::ReadUncommitted => "read uncommitted",
+            Level::ReadCommitted => "read committed",
+            Level::RepeatableRead => "repeatable read",
+            Level::Serializable => "serializable",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let words = text
+            .split(|c: char| c.is_whitespace() || c == '_')
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        [
+            Level::ReadUncommitted,
+            Level::ReadCommitted,
+            Level::RepeatableRead,
+            Level::Serializable,
+        ]
+        .into_iter()
+        .find(|l| l.name() == words)
+        .ok_or_else(|| {
+            Error::new(
+                SqlState::new(b"22023"),
+                format!("invalid value for parameter \"transaction_isolation\": \"{text}\""),
             )
-            | TransactionMode::AccessMode(TransactionAccessMode::ReadWrite) => {}
+        })
+    }
+
+    fn from_ast(level: &TransactionIsolationLevel) -> Result<Self> {
+        Ok(match level {
+            TransactionIsolationLevel::ReadUncommitted => Level::ReadUncommitted,
+            TransactionIsolationLevel::ReadCommitted => Level::ReadCommitted,
+            TransactionIsolationLevel::RepeatableRead => Level::RepeatableRead,
+            TransactionIsolationLevel::Serializable => Level::Serializable,
             other => {
                 return Err(Error::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
-                    format!(
-                        "{other} is not supported yet (snapshot isolation only until v0.1 step 6)"
-                    ),
+                    format!("isolation level {other} is not supported"),
                 ));
             }
+        })
+    }
+
+    /// What the transaction layer enforces. Snapshot isolation is at least
+    /// as strong as READ UNCOMMITTED, READ COMMITTED and REPEATABLE READ.
+    pub(crate) fn isolation(self) -> Isolation {
+        match self {
+            Level::Serializable => Isolation::Serializable,
+            _ => Isolation::Snapshot,
         }
     }
+}
+
+fn parse_bool(name: &str, text: &str) -> Result<bool> {
+    match text.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "t" | "y" => Ok(true),
+        "off" | "false" | "no" | "0" | "f" | "n" => Ok(false),
+        _ => Err(Error::new(
+            SqlState::new(b"22023"),
+            format!("parameter \"{name}\" requires a Boolean value"),
+        )),
+    }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "on" } else { "off" }
+}
+
+/// Isolation level and access mode of one transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TxnModes {
+    pub(crate) level: Level,
+    pub(crate) read_only: bool,
+}
+
+/// Modes of the open transaction block, and whether it has run a query yet
+/// (the isolation level can only change before the first one).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveModes {
+    pub(crate) modes: TxnModes,
+    pub(crate) queried: bool,
+}
+
+/// Applies `BEGIN`/`SET TRANSACTION` modes on top of `base`.
+pub(crate) fn apply_modes(base: TxnModes, modes: &[TransactionMode]) -> Result<TxnModes> {
+    let mut out = base;
+    for mode in modes {
+        match mode {
+            TransactionMode::IsolationLevel(l) => out.level = Level::from_ast(l)?,
+            TransactionMode::AccessMode(TransactionAccessMode::ReadOnly) => out.read_only = true,
+            TransactionMode::AccessMode(TransactionAccessMode::ReadWrite) => out.read_only = false,
+        }
+    }
+    Ok(out)
+}
+
+fn must_precede_queries() -> Error {
+    Error::new(
+        SqlState::new(b"25001"),
+        "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+    )
+}
+
+/// Changes the open transaction's modes (`SET TRANSACTION`, or `SET
+/// transaction_isolation`/`transaction_read_only`). Outside a transaction
+/// block PostgreSQL only warns, so this does nothing.
+fn set_active(
+    active: Option<&mut ActiveModes>,
+    new: impl FnOnce(TxnModes) -> Result<TxnModes>,
+) -> Result<()> {
+    let Some(active) = active else {
+        return Ok(());
+    };
+    let modes = new(active.modes)?;
+    if active.queried && modes.level != active.modes.level {
+        return Err(must_precede_queries());
+    }
+    if active.queried && active.modes.read_only && !modes.read_only {
+        return Err(Error::new(
+            SqlState::new(b"25006"),
+            "transaction read-write mode must be set before any query",
+        ));
+    }
+    active.modes = modes;
     Ok(())
 }
 
@@ -137,8 +254,36 @@ impl Settings {
                 format!("client_encoding {value} is not supported; use UTF8"),
             ));
         }
+        let value = match name {
+            "default_transaction_isolation" => Level::parse(&value)?.name().to_owned(),
+            "default_transaction_read_only" => on_off(parse_bool(name, &value)?).to_owned(),
+            _ => value,
+        };
         self.values.insert(name.to_owned(), value);
         Ok(Output::command("SET"))
+    }
+
+    /// Modes for a transaction started now, before `BEGIN … <modes>`.
+    pub(crate) fn default_modes(&self) -> TxnModes {
+        let get = |name| self.values.get(name).map(String::as_str).unwrap_or("");
+        TxnModes {
+            level: Level::parse(get("default_transaction_isolation"))
+                .unwrap_or(Level::RepeatableRead),
+            read_only: parse_bool("", get("default_transaction_read_only")).unwrap_or(false),
+        }
+    }
+
+    /// `transaction_isolation` and `transaction_read_only`: the open
+    /// transaction's modes, or the defaults outside a transaction block.
+    fn transaction_values(&self, active: Option<&ActiveModes>) -> [(String, String); 2] {
+        let modes = active.map_or_else(|| self.default_modes(), |a| a.modes);
+        [
+            ("transaction_isolation".into(), modes.level.name().into()),
+            (
+                "transaction_read_only".into(),
+                on_off(modes.read_only).into(),
+            ),
+        ]
     }
 
     pub(crate) fn reset(&mut self, name: Option<&str>) -> Output {
@@ -156,7 +301,7 @@ impl Settings {
         Output::command("RESET")
     }
 
-    pub(crate) fn show(&self, name: &str) -> Result<Output> {
+    pub(crate) fn show(&self, name: &str, active: Option<&ActiveModes>) -> Result<Output> {
         let text = |columns: Vec<(&str, DataType)>, rows: Vec<Vec<String>>| Output::Rows {
             columns: columns
                 .into_iter()
@@ -178,6 +323,9 @@ impl Settings {
                 server_version(),
                 String::new(),
             ]);
+            for (k, v) in self.transaction_values(active) {
+                rows.push(vec![k, v, String::new()]);
+            }
             rows.sort();
             return Ok(text(
                 vec![
@@ -188,8 +336,14 @@ impl Settings {
                 rows,
             ));
         }
+        let dynamic = self
+            .transaction_values(active)
+            .into_iter()
+            .find(|(k, _)| k == name);
         let value = if name == "server_version" {
             server_version()
+        } else if let Some((_, v)) = dynamic {
+            v
         } else {
             self.values.get(name).cloned().ok_or_else(|| {
                 Error::new(
@@ -201,23 +355,62 @@ impl Settings {
         Ok(text(vec![(name, DataType::Text)], vec![vec![value]]))
     }
 
-    /// Statements handled here, or `None` if `stmt` is not a settings statement.
-    pub(crate) fn execute(&mut self, stmt: &ast::Statement) -> Option<Result<Output>> {
+    /// Statements handled here, or `None` if `stmt` is not a settings
+    /// statement. `active` is the open transaction block, if any.
+    pub(crate) fn execute(
+        &mut self,
+        stmt: &ast::Statement,
+        active: Option<&mut ActiveModes>,
+    ) -> Option<Result<Output>> {
         use ast::{Reset, Set, Statement};
+        let set = Output::command("SET");
         Some(match stmt {
             Statement::Set(Set::SingleAssignment {
                 variable, values, ..
-            }) => setting_text(values).and_then(|v| self.set(&object_name(variable), v)),
+            }) => setting_text(values).and_then(|v| match object_name(variable).as_str() {
+                "transaction_isolation" => {
+                    let level = Level::parse(&v)?;
+                    set_active(active, |m| Ok(TxnModes { level, ..m })).map(|()| set)
+                }
+                "transaction_read_only" => {
+                    let read_only = parse_bool("transaction_read_only", &v)?;
+                    set_active(active, |m| Ok(TxnModes { read_only, ..m })).map(|()| set)
+                }
+                name => self.set(name, v),
+            }),
             Statement::Set(Set::SetTimeZone { value, .. }) => {
                 setting_text(std::slice::from_ref(value)).and_then(|v| self.set("timezone", v))
             }
             Statement::Set(Set::SetNames { charset_name, .. }) => {
                 self.set("client_encoding", charset_name.value.clone())
             }
-            Statement::Set(Set::SetTransaction { modes, .. }) => {
-                check_modes(modes).map(|()| Output::command("SET"))
+            Statement::Set(Set::SetTransaction {
+                modes,
+                snapshot: None,
+                session: true,
+            }) => apply_modes(self.default_modes(), modes).map(|m| {
+                self.values.insert(
+                    "default_transaction_isolation".into(),
+                    m.level.name().into(),
+                );
+                self.values.insert(
+                    "default_transaction_read_only".into(),
+                    on_off(m.read_only).into(),
+                );
+                set
+            }),
+            Statement::Set(Set::SetTransaction {
+                modes,
+                snapshot: None,
+                session: false,
+            }) => set_active(active, |m| apply_modes(m, modes)).map(|()| set),
+            Statement::Set(Set::SetTransaction { .. }) => Err(Error::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "SET TRANSACTION SNAPSHOT is not supported",
+            )),
+            Statement::ShowVariable { variable } => {
+                self.show(&name_of(variable), active.as_deref())
             }
-            Statement::ShowVariable { variable } => self.show(&name_of(variable)),
             Statement::Reset(r) => Ok(match &r.reset {
                 Reset::ALL => self.reset(None),
                 Reset::ConfigurationParameter(name) => self.reset(Some(&object_name(name))),

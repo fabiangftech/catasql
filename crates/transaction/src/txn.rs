@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use catasql_core::{Error, Result, SqlState, Timestamp};
 use catasql_storage::{KeyRange, Keyspace, KvEngine, KvSnapshot};
@@ -13,20 +13,41 @@ pub(crate) type WriteSet = BTreeMap<(Keyspace, Vec<u8>), Option<Vec<u8>>>;
 
 /// A read the commit depends on: if another transaction committed a write
 /// there after this transaction's snapshot, the commit fails with `40001`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReadCheck {
     Key(Keyspace, Vec<u8>),
     Prefix(Keyspace, Vec<u8>),
 }
 
-/// A snapshot-isolated transaction. Dropping it without calling
-/// [`commit`](Self::commit) rolls it back (nothing was written).
+/// How much a transaction checks at commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Isolation {
+    /// Snapshot isolation: written keys must not have been committed by
+    /// someone else since `read_ts` (first committer wins). Serves READ
+    /// COMMITTED and REPEATABLE READ.
+    #[default]
+    Snapshot,
+    /// Snapshot isolation plus read validation: every key and prefix the
+    /// transaction read must also be unchanged since `read_ts`.
+    ///
+    /// A committed serializable writer behaves as if it ran entirely at its
+    /// `commit_ts`, so writers are serial in `commit_ts` order. A read-only
+    /// transaction's snapshot is then a prefix of that order, so read-only
+    /// transactions are never validated and never fail.
+    Serializable,
+}
+
+/// A transaction. Dropping it without calling [`commit`](Self::commit) rolls
+/// it back (nothing was written).
 pub struct Transaction<E: KvEngine> {
     shared: Arc<Shared<E>>,
     snap: E::Snapshot,
     read_ts: Timestamp,
     writes: WriteSet,
-    reads: Vec<ReadCheck>,
+    isolation: Isolation,
+    /// Declared reads, plus every read when serializable. A mutex because
+    /// reads take `&self`.
+    reads: Mutex<BTreeSet<ReadCheck>>,
 }
 
 impl<E: KvEngine> std::fmt::Debug for Transaction<E> {
@@ -49,7 +70,28 @@ impl<E: KvEngine> Transaction<E> {
             snap,
             read_ts,
             writes: WriteSet::new(),
-            reads: Vec::new(),
+            isolation: Isolation::Snapshot,
+            reads: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    pub fn isolation(&self) -> Isolation {
+        self.isolation
+    }
+
+    /// Changes what [`commit`](Self::commit) validates. Reads made before the
+    /// change are not tracked, so set it before the first read.
+    pub fn set_isolation(&mut self, isolation: Isolation) {
+        self.isolation = isolation;
+    }
+
+    fn reads(&self) -> MutexGuard<'_, BTreeSet<ReadCheck>> {
+        self.reads.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn track(&self, check: ReadCheck) {
+        if self.isolation == Isolation::Serializable {
+            self.reads().insert(check);
         }
     }
 
@@ -62,12 +104,16 @@ impl<E: KvEngine> Transaction<E> {
         if let Some(buffered) = self.writes.get(&(ks, key.to_vec())) {
             return Ok(buffered.clone());
         }
+        self.track(ReadCheck::Key(ks, key.to_vec()));
         Ok(mvcc::read_version(&self.snap, ks, key, self.read_ts)?.and_then(|(_, v)| v))
     }
 
     /// Every live `(key, value)` whose logical key starts with `prefix`,
     /// ascending, including this transaction's own writes.
     pub fn scan_prefix(&self, ks: Keyspace, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        // Tracking the whole prefix also catches keys inserted later
+        // (phantoms), not only changes to the keys returned.
+        self.track(ReadCheck::Prefix(ks, prefix.to_vec()));
         let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         let mut current: Option<Vec<u8>> = None; // logical key already resolved
         for item in self.snap.scan(ks, KeyRange::prefix(prefix.to_vec())) {
@@ -96,20 +142,14 @@ impl<E: KvEngine> Transaction<E> {
     /// entries: DML that read a table definition must not commit after a
     /// concurrent DDL changed it.
     pub fn validate_key(&mut self, ks: Keyspace, key: &[u8]) {
-        let check = ReadCheck::Key(ks, key.to_vec());
-        if !self.reads.contains(&check) {
-            self.reads.push(check);
-        }
+        self.reads().insert(ReadCheck::Key(ks, key.to_vec()));
     }
 
     /// Like [`Transaction::validate_key`] for every key under `prefix`.
     /// The check scans the prefix at commit time, so it is meant for DDL
     /// (an index backfill must not miss rows committed concurrently).
     pub fn validate_prefix(&mut self, ks: Keyspace, prefix: &[u8]) {
-        let check = ReadCheck::Prefix(ks, prefix.to_vec());
-        if !self.reads.contains(&check) {
-            self.reads.push(check);
-        }
+        self.reads().insert(ReadCheck::Prefix(ks, prefix.to_vec()));
     }
 
     pub fn put(&mut self, ks: Keyspace, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
@@ -123,17 +163,24 @@ impl<E: KvEngine> Transaction<E> {
     /// Validates and durably commits. Returns the commit timestamp, or
     /// `read_ts` for a read-only transaction.
     ///
-    /// Errors: `40001` on a write-write conflict (retry the whole transaction),
-    /// `58030` if storage failed (the process should restart and recover).
+    /// Errors: `40001` on a conflict (retry the whole transaction), `58030` if
+    /// storage failed (the process should restart and recover).
     pub fn commit(self) -> Result<Timestamp> {
         if self.writes.is_empty() {
+            // Nothing to order: the snapshot was consistent (see [`Isolation`]).
             return Ok(self.read_ts);
         }
+        let reads = self
+            .reads
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .collect();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let request = CommitRequest {
             read_ts: self.read_ts,
             writes: self.writes,
-            reads: self.reads,
+            reads,
             reply: reply_tx,
         };
         self.shared.submit(request)?;

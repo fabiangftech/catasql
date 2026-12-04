@@ -36,7 +36,7 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
 
 - Step 4b (extended query) is done:
   - `planner/src/params.rs`: `$n` types are inferred from context (INSERT target column, `WHERE col = $n`, casts) unless the client declares them; an untyped parameter gives `42P18`. `planner::describe` reports parameter types and result columns; `plan_with_params` binds values.
-  - `executor`: `Session::prepare`/`execute_prepared`; `settings.rs` handles `SET`/`SHOW`/`RESET`/`DISCARD ALL` and refuses `SERIALIZABLE` (`0A000`) until step 6; `SELECT` without `FROM` (constants, casts, `version()`, `current_user`, …) becomes `Plan::Values`.
+  - `executor`: `Session::prepare`/`execute_prepared`; `settings.rs` handles `SET`/`SHOW`/`RESET`/`DISCARD ALL`; `SELECT` without `FROM` (constants, casts, `version()`, `current_user`, …) becomes `Plan::Values`.
   - `protocol/src/handler.rs`: `ExtendedQueryHandler` with a `QueryParser`; parameters decoded in text or binary, results in the format each column requests. Portal `max_rows` is ignored (all rows are sent).
   - `tests/conformance/stock/`: smoke programs for stock pgjdbc, pgx, psycopg 3 and node-postgres; `run.sh` starts a throwaway catasqld; CI job `drivers` runs all four.
 
@@ -60,11 +60,18 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
     - `tests/isolation/hermitage.slt`, the Hermitage matrix, which matches PostgreSQL REPEATABLE READ (the slt runner reads both folders);
     - planner access-path unit tests.
 
-The other crates are documented stubs. Next: step 6 (SERIALIZABLE: read-set validation on top of read checks), then step 7 (joins, aggregates, `EXPLAIN`).
+- Step 6 (SERIALIZABLE) is done:
+  - `transaction`: `Isolation::{Snapshot, Serializable}` via `Transaction::set_isolation`. Serializable transactions record every `get` key and `scan_prefix` prefix as read checks. Read-only transactions skip validation, so they never fail.
+  - `transaction/src/recent.rs`: the sequencer's recent-writes index (newest `commit_ts` per key after a horizon, bounded by `TxnOptions::recent_writes`). Older snapshots fall back to storage checks.
+  - `executor/src/settings.rs`: `Level`/`TxnModes`. `BEGIN`/`SET TRANSACTION`/`SET SESSION CHARACTERISTICS`/`default_transaction_isolation`/`default_transaction_read_only`; `25001` if the level changes after the first query; `READ ONLY` → `25006`.
+  - Tests: `tests/isolation/serializable.slt` (Hermitage at SERIALIZABLE: everything prevented); `tests/integration/tests/serializable.rs` (8-thread write skew; the REPEATABLE READ variant is `#[ignore]`d and shows the anomaly).
+
+The other crates are documented stubs. Next: step 7 (joins, aggregates, `ORDER BY`, `EXPLAIN`).
 
 **Known limitations, intentional for now:**
 
-- Isolation is snapshot isolation; SERIALIZABLE arrives in step 6. A writer that PostgreSQL would block instead continues and fails with `40001` at COMMIT.
+- A writer that PostgreSQL would block instead continues and fails with `40001` at COMMIT.
+- SERIALIZABLE is backward validation, not SSI: a writer whose read was overwritten by an earlier commit always fails, even without a cycle, and full scans conflict per table. More retries than PostgreSQL, same guarantee. `DEFERRABLE` is not parsed by sqlparser.
 - The catalog is postcard-encoded with no format version: data directories from before step 5 cannot be read (pre-release, no migration).
 - No foreign keys, `RETURNING`, `ON CONFLICT`, `ALTER TABLE`, joins, `ORDER BY` or aggregates yet. Float columns cannot be keys or indexed.
 - On fjall, `DeleteRange` is expanded into point deletes.
@@ -88,7 +95,8 @@ cargo test --workspace                              # CI uses: cargo nextest run
 cargo test -p catasql-storage                       # one crate
 cargo test -p catasql-storage codec::tests::roundtrip   # one test
 cargo test -p catasql-tests --test mvcc_storage     # one integration test file
-cargo test -p catasql-tests --test logic             # SQL logic tests (tests/logic/*.slt)
+cargo test -p catasql-tests --test logic             # SQL logic tests (tests/logic/*.slt, tests/isolation/*.slt)
+cargo test -p catasql-tests --test serializable -- --nocapture --include-ignored   # write skew: SERIALIZABLE vs REPEATABLE READ
 CATASQL_CRASH_CYCLES=30 CATASQL_SEED=7 cargo test -p catasql-tests --test crash -- --nocapture   # kill -9 durability
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all

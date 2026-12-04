@@ -37,6 +37,8 @@ pub(crate) struct Context<'a> {
     pub(crate) database: &'a str,
     pub(crate) types: &'a [Option<DataType>],
     pub(crate) params: &'a [Value],
+    /// `READ ONLY` transaction: only queries may run.
+    pub(crate) read_only: bool,
 }
 
 impl EvalContext for Context<'_> {
@@ -65,6 +67,24 @@ pub(crate) fn run<E: KvEngine>(
     ctx: &Context<'_>,
 ) -> Result<Output> {
     let plan = catasql_planner::plan_with_params(stmt, &TxnCatalog(txn), ctx.types, ctx.params)?;
+    if ctx.read_only {
+        let what = match &plan {
+            Plan::Select(_) => None,
+            Plan::CreateTable { .. } => Some("CREATE TABLE"),
+            Plan::CreateIndex { .. } => Some("CREATE INDEX"),
+            Plan::DropTable { .. } => Some("DROP TABLE"),
+            Plan::DropIndex { .. } => Some("DROP INDEX"),
+            Plan::Insert { .. } => Some("INSERT"),
+            Plan::Update { .. } => Some("UPDATE"),
+            Plan::Delete { .. } => Some("DELETE"),
+        };
+        if let Some(what) = what {
+            return Err(Error::new(
+                SqlState::new(b"25006"),
+                format!("cannot execute {what} in a read-only transaction"),
+            ));
+        }
+    }
     match plan {
         Plan::CreateTable {
             spec,

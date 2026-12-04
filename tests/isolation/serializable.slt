@@ -1,0 +1,722 @@
+# Hermitage isolation matrix (https://github.com/ept/hermitage) at
+# SERIALIZABLE (v0.1 step 6): the scenarios of hermitage.slt, each started
+# with BEGIN ISOLATION LEVEL SERIALIZABLE.
+#
+# Expected: every anomaly is prevented, including G2-item (write skew) and
+# G2 (anti-dependency cycles), as in PostgreSQL SERIALIZABLE.
+#
+# How: a serializable transaction records every key and prefix it reads; its
+# commit fails with 40001 if any of them changed after its snapshot, so each
+# committed writer behaves as if it ran entirely at its commit timestamp.
+# Read-only transactions are never validated and never fail.
+
+statement ok
+CREATE TABLE stest (id INT PRIMARY KEY, value INT)
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G0: write cycles
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE stest SET value = 12 WHERE id = 1
+
+connection t1
+statement ok
+UPDATE stest SET value = 21 WHERE id = 2
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement ok
+UPDATE stest SET value = 22 WHERE id = 2
+
+connection t2
+statement error (40001)
+COMMIT
+
+query II rowsort
+SELECT * FROM stest
+----
+1 11
+2 21
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G1a: aborted reads
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+statement ok
+UPDATE stest SET value = 101 WHERE id = 1
+
+connection t2
+query II rowsort
+SELECT * FROM stest
+----
+1 10
+2 20
+
+connection t1
+statement ok
+ROLLBACK
+
+connection t2
+query II rowsort
+SELECT * FROM stest
+----
+1 10
+2 20
+
+connection t2
+statement ok
+COMMIT
+
+# ------------------------------------------------------------ G1b: intermediate reads
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+statement ok
+UPDATE stest SET value = 101 WHERE id = 1
+
+connection t2
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t1
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t2
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G1c: circular information flow
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE stest SET value = 22 WHERE id = 2
+
+connection t1
+query II
+SELECT * FROM stest WHERE id = 2
+----
+2 20
+
+connection t2
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t1
+statement ok
+COMMIT
+
+# Each read what the other wrote: a cycle, so the second commit fails.
+connection t2
+statement error (40001)
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ OTV: observed transaction vanishes
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t1
+statement ok
+UPDATE stest SET value = 19 WHERE id = 2
+
+connection t2
+statement ok
+UPDATE stest SET value = 12 WHERE id = 1
+
+connection t1
+statement ok
+COMMIT
+
+connection t3
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t3
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 11
+
+connection t2
+statement ok
+UPDATE stest SET value = 18 WHERE id = 2
+
+connection t3
+query II
+SELECT * FROM stest WHERE id = 2
+----
+2 19
+
+connection t2
+statement error (40001)
+COMMIT
+
+connection t3
+query II rowsort
+SELECT * FROM stest
+----
+1 11
+2 19
+
+connection t3
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ PMP: predicate many preceders
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE value = 30
+----
+
+connection t2
+statement ok
+INSERT INTO stest VALUES (3, 30)
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+query II
+SELECT * FROM stest WHERE value % 3 = 0
+----
+
+connection t1
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ PMP with write predicates
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+statement count 2
+UPDATE stest SET value = value + 10
+
+connection t2
+query II
+SELECT * FROM stest WHERE value = 20
+----
+2 20
+
+connection t2
+statement count 1
+DELETE FROM stest WHERE value = 20
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement error (40001)
+COMMIT
+
+query II rowsort
+SELECT * FROM stest
+----
+1 20
+2 30
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ P4: lost update
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t2
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t1
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement error (40001)
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G-single: read skew
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t2
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t2
+query II
+SELECT * FROM stest WHERE id = 2
+----
+2 20
+
+connection t2
+statement ok
+UPDATE stest SET value = 12 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE stest SET value = 18 WHERE id = 2
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+query II
+SELECT * FROM stest WHERE id = 2
+----
+2 20
+
+connection t1
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G-single with predicate dependencies
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II rowsort
+SELECT * FROM stest WHERE value % 5 = 0
+----
+1 10
+2 20
+
+connection t2
+statement count 1
+UPDATE stest SET value = 12 WHERE value = 10
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+query II
+SELECT * FROM stest WHERE value % 3 = 0
+----
+
+connection t1
+statement ok
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G-single with a write
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 10
+
+connection t2
+statement ok
+UPDATE stest SET value = 12 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE stest SET value = 18 WHERE id = 2
+
+connection t2
+statement ok
+COMMIT
+
+connection t1
+statement count 1
+DELETE FROM stest WHERE value = 20
+
+connection t1
+statement error (40001)
+COMMIT
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G2-item: write skew (PREVENTED)
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II rowsort
+SELECT * FROM stest WHERE id IN (1, 2)
+----
+1 10
+2 20
+
+connection t2
+query II rowsort
+SELECT * FROM stest WHERE id IN (1, 2)
+----
+1 10
+2 20
+
+connection t1
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t2
+statement ok
+UPDATE stest SET value = 21 WHERE id = 2
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement error could not serialize access due to read/write dependencies
+COMMIT
+
+query II rowsort
+SELECT * FROM stest
+----
+1 11
+2 20
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ G2: anti-dependency cycles (PREVENTED)
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t2
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE value % 3 = 0
+----
+
+connection t2
+query II
+SELECT * FROM stest WHERE value % 3 = 0
+----
+
+connection t1
+statement ok
+INSERT INTO stest VALUES (3, 30)
+
+connection t2
+statement ok
+INSERT INTO stest VALUES (4, 42)
+
+connection t1
+statement ok
+COMMIT
+
+connection t2
+statement error (40001)
+COMMIT
+
+query II rowsort
+SELECT * FROM stest
+----
+1 10
+2 20
+3 30
+
+statement ok
+DELETE FROM stest
+
+statement ok
+INSERT INTO stest VALUES (1, 10), (2, 20)
+
+# ------------------------------------------------------------ read-only transactions never fail
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II rowsort
+SELECT * FROM stest
+----
+1 10
+2 20
+
+connection t2
+statement ok
+UPDATE stest SET value = 11 WHERE id = 1
+
+connection t1
+query II rowsort
+SELECT * FROM stest
+----
+1 10
+2 20
+
+connection t1
+statement ok
+COMMIT
+
+# ------------------------------------------------------------ a stale read fails, even without a cycle
+# Difference from PostgreSQL: t1 read id 1, t2 changed it and committed
+# first, then t1 writes elsewhere. The order t1, t2 would be serializable and
+# PostgreSQL's SSI commits both; CataSQL orders writers by commit time, so
+# t1 (which read the old value) fails and must retry.
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE id = 1
+----
+1 11
+
+connection t2
+statement ok
+UPDATE stest SET value = 12 WHERE id = 1
+
+connection t1
+statement ok
+UPDATE stest SET value = 21 WHERE id = 2
+
+connection t1
+statement error (40001)
+COMMIT
+
+# ------------------------------------------------------------ unrelated reads do not conflict
+# Index and primary key lookups record only what they touched.
+statement ok
+CREATE INDEX stest_value ON stest (value)
+
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE value = 20
+----
+2 20
+
+connection t2
+statement ok
+INSERT INTO stest VALUES (5, 50)
+
+connection t2
+statement ok
+UPDATE stest SET value = 13 WHERE id = 1
+
+connection t1
+statement ok
+UPDATE stest SET value = 22 WHERE id = 2
+
+connection t1
+statement ok
+COMMIT
+
+# …but a matching insert is a phantom.
+connection t1
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+connection t1
+query II
+SELECT * FROM stest WHERE value = 60
+----
+
+connection t2
+statement ok
+INSERT INTO stest VALUES (6, 60)
+
+connection t1
+statement ok
+INSERT INTO stest VALUES (7, 60)
+
+connection t1
+statement error (40001)
+COMMIT
+
+query II rowsort
+SELECT * FROM stest
+----
+1 13
+2 22
+5 50
+6 60

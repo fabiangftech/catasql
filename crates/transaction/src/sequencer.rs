@@ -1,11 +1,10 @@
 //! The commit sequencer: one thread that owns the commit order.
 //!
 //! It drains every pending request into a *group*. For each request in order
-//! it validates write-write conflicts and assigns a `commit_ts`. Then it
-//! writes the whole group with one fsynced batch, publishes the new
-//! visibility watermark, and replies.
-
-use std::collections::HashSet;
+//! it validates conflicts (written keys and declared reads, see
+//! [`find_conflict`]) and assigns a `commit_ts`. Then it writes the whole
+//! group with one fsynced batch, publishes the new visibility watermark, and
+//! replies.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -15,12 +14,29 @@ use catasql_core::{Env, Error, HlcClock, Result, SqlState, Timestamp};
 use catasql_storage::{Durability, Keyspace, KvEngine, KvSnapshot, WriteBatch};
 
 use crate::mvcc;
+use crate::recent::RecentWrites;
 use crate::txn::{ReadCheck, Transaction, WriteSet};
 
 /// Upper bound on transactions per group commit.
 const MAX_GROUP: usize = 256;
 /// Bounded queue: callers block (backpressure) instead of growing memory.
 const QUEUE_DEPTH: usize = 1024;
+
+/// Tuning knobs for [`TxnManager::open_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxnOptions {
+    /// Keys kept in the sequencer's recent-writes index. Conflict checks for
+    /// transactions older than the index fall back to storage reads.
+    pub recent_writes: usize,
+}
+
+impl Default for TxnOptions {
+    fn default() -> Self {
+        Self {
+            recent_writes: 100_000,
+        }
+    }
+}
 
 pub(crate) struct CommitRequest {
     pub(crate) read_ts: Timestamp,
@@ -86,6 +102,11 @@ impl<E: KvEngine> std::fmt::Debug for TxnManager<E> {
 impl<E: KvEngine> TxnManager<E> {
     /// Recovers `last_commit_ts` from storage and starts the sequencer.
     pub fn open(engine: Arc<E>, env: Env) -> Result<Self> {
+        Self::open_with(engine, env, TxnOptions::default())
+    }
+
+    /// [`open`](Self::open) with explicit [`TxnOptions`].
+    pub fn open_with(engine: Arc<E>, env: Env, options: TxnOptions) -> Result<Self> {
         let last = match engine
             .snapshot()
             .get(Keyspace::Meta, &mvcc::last_commit_key())?
@@ -109,7 +130,10 @@ impl<E: KvEngine> TxnManager<E> {
         let worker = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("catasql-sequencer".into())
-            .spawn(move || run(worker, rx, HlcClock::resume_after(last), env))
+            .spawn(move || {
+                let recent = RecentWrites::new(last, options.recent_writes);
+                run(worker, rx, HlcClock::resume_after(last), env, recent)
+            })
             .map_err(|e| Error::internal(format!("cannot start sequencer: {e}")))?;
         Ok(Self {
             shared,
@@ -144,7 +168,13 @@ impl<E: KvEngine> Drop for TxnManager<E> {
     }
 }
 
-fn run<E: KvEngine>(shared: Arc<Shared<E>>, rx: Receiver<Msg>, mut hlc: HlcClock, env: Env) {
+fn run<E: KvEngine>(
+    shared: Arc<Shared<E>>,
+    rx: Receiver<Msg>,
+    mut hlc: HlcClock,
+    env: Env,
+    mut recent: RecentWrites,
+) {
     let mut shutting_down = false;
     while !shutting_down {
         let mut group = Vec::new();
@@ -162,7 +192,7 @@ fn run<E: KvEngine>(shared: Arc<Shared<E>>, rx: Receiver<Msg>, mut hlc: HlcClock
                 Err(_) => break,
             }
         }
-        commit_group(&shared, &mut hlc, &env, group);
+        commit_group(&shared, &mut hlc, &env, &mut recent, group);
     }
 }
 
@@ -170,6 +200,7 @@ fn commit_group<E: KvEngine>(
     shared: &Shared<E>,
     hlc: &mut HlcClock,
     env: &Env,
+    recent: &mut RecentWrites,
     group: Vec<CommitRequest>,
 ) {
     if shared.poisoned.load(Ordering::Acquire) {
@@ -181,17 +212,21 @@ fn commit_group<E: KvEngine>(
 
     let snap = shared.engine.snapshot();
     let mut batch = WriteBatch::new();
-    let mut written: HashSet<(Keyspace, Vec<u8>)> = HashSet::new();
     let mut outcomes: Vec<(SyncSender<Result<Timestamp>>, Result<Timestamp>)> =
         Vec::with_capacity(group.len());
     let mut last_ts = None;
 
     for req in group {
-        let outcome = match find_conflict(&snap, &written, &req) {
+        let outcome = match find_conflict(&snap, recent, &req) {
             Err(e) => Err(e),
-            Ok(Some(())) => Err(Error::new(
+            Ok(Some(conflict)) => Err(Error::new(
                 SqlState::SERIALIZATION_FAILURE,
-                "could not serialize access due to concurrent update",
+                match conflict {
+                    Conflict::Write => "could not serialize access due to concurrent update",
+                    Conflict::Read => {
+                        "could not serialize access due to read/write dependencies among transactions"
+                    }
+                },
             )),
             Ok(None) => {
                 let ts = hlc.next(env.clock.now_millis());
@@ -201,8 +236,9 @@ fn commit_group<E: KvEngine>(
                         mvcc::version_key(key, ts),
                         mvcc::encode_value(value.as_deref()),
                     );
-                    written.insert((*ks, key.clone()));
                 }
+                // Recorded right away, so later requests of this group see it.
+                recent.record(ts, req.writes.into_keys().collect());
                 last_ts = Some(ts);
                 Ok(ts)
             }
@@ -234,39 +270,46 @@ fn commit_group<E: KvEngine>(
     }
 }
 
-/// `Some(())` if any key `req` writes, or any read it depends on, was
-/// committed after `req.read_ts`, either on disk or by an earlier transaction
-/// of the same group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conflict {
+    /// Someone committed a key this transaction writes (first committer wins).
+    Write,
+    /// Someone committed under a key or prefix this transaction read.
+    Read,
+}
+
+/// Whether a key `req` writes, or a read it depends on, was committed after
+/// `req.read_ts`, either on disk or by an earlier transaction of this group.
+///
+/// `recent` holds every commit after its horizon, including this group's, so
+/// it answers alone when `read_ts` is not older than the horizon. Otherwise
+/// the storage snapshot (taken before this group) covers the rest.
 fn find_conflict(
     snap: &impl KvSnapshot,
-    written: &HashSet<(Keyspace, Vec<u8>)>,
+    recent: &RecentWrites,
     req: &CommitRequest,
-) -> Result<Option<()>> {
+) -> Result<Option<Conflict>> {
+    let ts = req.read_ts;
+    let only_recent = recent.covers(ts);
+    let key_changed = |ks: Keyspace, key: &[u8]| -> Result<bool> {
+        Ok(recent.key_changed(ks, key, ts)
+            || (!only_recent && mvcc::latest_commit_ts(snap, ks, key)?.is_some_and(|c| c > ts)))
+    };
     for (ks, key) in req.writes.keys() {
-        if written.contains(&(*ks, key.clone())) {
-            return Ok(Some(()));
-        }
-        if let Some(ts) = mvcc::latest_commit_ts(snap, *ks, key)?
-            && ts > req.read_ts
-        {
-            return Ok(Some(()));
+        if key_changed(*ks, key)? {
+            return Ok(Some(Conflict::Write));
         }
     }
     for check in &req.reads {
         let changed = match check {
-            ReadCheck::Key(ks, key) => {
-                written.contains(&(*ks, key.clone()))
-                    || mvcc::latest_commit_ts(snap, *ks, key)?.is_some_and(|ts| ts > req.read_ts)
-            }
+            ReadCheck::Key(ks, key) => key_changed(*ks, key)?,
             ReadCheck::Prefix(ks, prefix) => {
-                written
-                    .iter()
-                    .any(|(wks, key)| wks == ks && key.starts_with(prefix))
-                    || mvcc::any_commit_after(snap, *ks, prefix, req.read_ts)?
+                recent.prefix_changed(*ks, prefix, ts)
+                    || (!only_recent && mvcc::any_commit_after(snap, *ks, prefix, ts)?)
             }
         };
         if changed {
-            return Ok(Some(()));
+            return Ok(Some(Conflict::Read));
         }
     }
     Ok(None)

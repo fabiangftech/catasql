@@ -371,16 +371,6 @@ async fn driver_startup_queries() {
         sqlstate(&client.prepare("SELECT $1").await.unwrap_err()),
         "42P18"
     );
-    // SERIALIZABLE is refused until it is real (v0.1 step 6).
-    assert_eq!(
-        sqlstate(
-            &client
-                .batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
-                .await
-                .unwrap_err()
-        ),
-        "0A000"
-    );
     client
         .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; COMMIT")
         .await
@@ -518,4 +508,58 @@ async fn update_and_delete_over_the_wire() {
         .map(|r| r.get(0))
         .collect();
     assert_eq!(left, ["c"]);
+}
+
+/// Write skew over the wire: two on-call doctors, each leaves after checking
+/// the other is still on call. SERIALIZABLE must let only one of them leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn serializable_prevents_write_skew_over_the_wire() {
+    use tokio_postgres::IsolationLevel;
+
+    let server = start().await;
+    let mut a = connect(server.port, "alice", "s3cret", "catasql")
+        .await
+        .unwrap();
+    let mut b = connect(server.port, "alice", "s3cret", "catasql")
+        .await
+        .unwrap();
+    a.batch_execute(
+        "CREATE TABLE doctors (name TEXT PRIMARY KEY, on_call BOOLEAN NOT NULL);
+         INSERT INTO doctors VALUES ('alice', true), ('bob', true)",
+    )
+    .await
+    .unwrap();
+
+    let ta = a
+        .build_transaction()
+        .isolation_level(IsolationLevel::Serializable)
+        .start()
+        .await
+        .unwrap();
+    let tb = b
+        .build_transaction()
+        .isolation_level(IsolationLevel::Serializable)
+        .start()
+        .await
+        .unwrap();
+    let count = |rows: Vec<tokio_postgres::Row>| rows.len();
+    let others = "SELECT name FROM doctors WHERE on_call = true";
+    assert_eq!(count(ta.query(others, &[]).await.unwrap()), 2);
+    assert_eq!(count(tb.query(others, &[]).await.unwrap()), 2);
+    ta.execute(
+        "UPDATE doctors SET on_call = false WHERE name = 'alice'",
+        &[],
+    )
+    .await
+    .unwrap();
+    tb.execute("UPDATE doctors SET on_call = false WHERE name = 'bob'", &[])
+        .await
+        .unwrap();
+    ta.commit().await.unwrap();
+    let err = tb.commit().await.unwrap_err();
+    assert_eq!(sqlstate(&err), "40001");
+
+    let left = a.query(others, &[]).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].get::<_, &str>(0), "bob");
 }

@@ -67,22 +67,130 @@ SET server_version = '1'
 statement error (0A000)
 SET client_encoding = 'LATIN1'
 
-# Isolation: snapshot isolation covers READ COMMITTED and REPEATABLE READ;
-# SERIALIZABLE is refused until v0.1 step 6.
+# Isolation levels and access modes (v0.1 step 6). Snapshot isolation
+# serves READ COMMITTED and REPEATABLE READ; SERIALIZABLE adds read
+# validation (tests/isolation/serializable.slt).
+query T
+SHOW transaction_isolation
+----
+repeatable read
+
 statement ok
-BEGIN ISOLATION LEVEL REPEATABLE READ
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+query T
+SHOW transaction_isolation
+----
+serializable
 
 statement ok
 COMMIT
 
-statement error (0A000)
-BEGIN ISOLATION LEVEL SERIALIZABLE
+statement ok
+SET default_transaction_isolation = 'serializable'
 
-statement error (0A000)
-SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE
+query T
+SHOW transaction_isolation
+----
+serializable
+
+statement ok
+BEGIN ISOLATION LEVEL READ COMMITTED
+
+query T
+SHOW transaction_isolation
+----
+read committed
+
+statement ok
+COMMIT
+
+statement error (22023)
+SET default_transaction_isolation = 'snapshot'
 
 statement ok
 SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED
+
+query T
+SHOW default_transaction_isolation
+----
+read committed
+
+statement ok
+RESET default_transaction_isolation
+
+# The level can change only before the first query of the transaction.
+statement ok
+BEGIN
+
+statement ok
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+query T
+SHOW transaction_isolation
+----
+serializable
+
+statement ok
+SELECT 1
+
+statement error (25001)
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ
+
+statement ok
+ROLLBACK
+
+# Outside a transaction block SET TRANSACTION has no effect (PostgreSQL warns).
+statement ok
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+
+query T
+SHOW transaction_isolation
+----
+repeatable read
+
+# READ ONLY transactions refuse writes and DDL with 25006.
+statement ok
+CREATE TABLE ro (id INT PRIMARY KEY)
+
+statement ok
+BEGIN READ ONLY
+
+query T
+SHOW transaction_read_only
+----
+on
+
+query I
+SELECT id FROM ro
+----
+
+statement error cannot execute INSERT in a read-only transaction
+INSERT INTO ro VALUES (1)
+
+statement ok
+ROLLBACK
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+
+statement error (25006)
+CREATE TABLE ro2 (id INT PRIMARY KEY)
+
+statement ok
+BEGIN READ WRITE
+
+statement ok
+INSERT INTO ro VALUES (1)
+
+statement ok
+COMMIT
+
+statement ok
+SET default_transaction_read_only = off
+
+statement ok
+DROP TABLE ro
 
 # A failed SET aborts the open transaction, like any other error.
 statement ok

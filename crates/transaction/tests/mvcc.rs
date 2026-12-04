@@ -3,7 +3,7 @@ use std::sync::Arc;
 use catasql_core::{Env, SqlState, Timestamp};
 use catasql_storage::codec::KeyWriter;
 use catasql_storage::{FjallEngine, Keyspace, MemoryEngine};
-use catasql_transaction::TxnManager;
+use catasql_transaction::{Isolation, Transaction, TxnManager, TxnOptions};
 
 const ROWS: Keyspace = Keyspace::Rows;
 
@@ -245,4 +245,162 @@ fn validated_prefix_sees_concurrent_commits_under_it() {
     outside.put(ROWS, key("u-unrelated"), b"y".to_vec());
     outside.commit().unwrap();
     ddl.commit().unwrap();
+}
+
+fn serializable<E: catasql_storage::KvEngine>(mgr: &TxnManager<E>) -> Transaction<E> {
+    let mut t = mgr.begin();
+    t.set_isolation(Isolation::Serializable);
+    t
+}
+
+/// Two doctors on call; each checks that the other is on call, then leaves.
+/// Snapshot isolation allows both (write skew); serializable must not.
+fn write_skew(mgr: &TxnManager<impl catasql_storage::KvEngine>, isolation: Isolation) -> bool {
+    let mut setup = mgr.begin();
+    setup.put(ROWS, key("alice"), b"on".to_vec());
+    setup.put(ROWS, key("bob"), b"on".to_vec());
+    setup.commit().unwrap();
+
+    let mut t1 = mgr.begin();
+    t1.set_isolation(isolation);
+    let mut t2 = mgr.begin();
+    t2.set_isolation(isolation);
+    assert_eq!(t1.get(ROWS, &key("bob")).unwrap(), Some(b"on".to_vec()));
+    assert_eq!(t2.get(ROWS, &key("alice")).unwrap(), Some(b"on".to_vec()));
+    t1.put(ROWS, key("alice"), b"off".to_vec());
+    t2.put(ROWS, key("bob"), b"off".to_vec());
+    t1.commit().unwrap();
+    match t2.commit() {
+        Ok(_) => true,
+        Err(e) => {
+            assert_eq!(e.state, SqlState::SERIALIZATION_FAILURE);
+            assert!(
+                e.message.contains("read/write dependencies"),
+                "{}",
+                e.message
+            );
+            false
+        }
+    }
+}
+
+#[test]
+fn serializable_prevents_write_skew() {
+    assert!(write_skew(&manager(), Isolation::Snapshot));
+    assert!(!write_skew(&manager(), Isolation::Serializable));
+}
+
+#[test]
+fn serializable_detects_phantoms_through_prefix_reads() {
+    let mgr = manager();
+    let under = |s: &str| {
+        let mut k = key("shift");
+        k.extend_from_slice(&key(s));
+        k
+    };
+    let mut t1 = serializable(&mgr);
+    assert!(t1.scan_prefix(ROWS, &key("shift")).unwrap().is_empty());
+    t1.put(ROWS, key("summary"), b"0 shifts".to_vec());
+
+    let mut t2 = mgr.begin();
+    t2.put(ROWS, under("mon"), b"x".to_vec());
+    t2.commit().unwrap();
+
+    let err = t1.commit().unwrap_err();
+    assert_eq!(err.state, SqlState::SERIALIZATION_FAILURE);
+}
+
+#[test]
+fn serializable_read_only_transactions_never_fail() {
+    let mgr = manager();
+    let mut setup = mgr.begin();
+    setup.put(ROWS, key("x"), b"1".to_vec());
+    setup.commit().unwrap();
+
+    let reader = serializable(&mgr);
+    assert_eq!(reader.get(ROWS, &key("x")).unwrap(), Some(b"1".to_vec()));
+    let mut writer = mgr.begin();
+    writer.put(ROWS, key("x"), b"2".to_vec());
+    writer.commit().unwrap();
+    assert_eq!(reader.get(ROWS, &key("x")).unwrap(), Some(b"1".to_vec()));
+    let read_ts = reader.read_ts();
+    assert_eq!(reader.commit().unwrap(), read_ts);
+}
+
+#[test]
+fn conflicts_outlive_the_recent_writes_index() {
+    // Capacity 1: every commit evicts the previous one, so old snapshots are
+    // checked against storage.
+    let (env, _clock) = Env::sim(7, 1_000_000);
+    let mgr = TxnManager::open_with(
+        Arc::new(MemoryEngine::new()),
+        env,
+        TxnOptions { recent_writes: 1 },
+    )
+    .unwrap();
+    let mut old = serializable(&mgr);
+    assert_eq!(old.get(ROWS, &key("a")).unwrap(), None);
+    old.scan_prefix(ROWS, &key("p")).unwrap();
+    old.put(ROWS, key("b"), b"old".to_vec());
+
+    for (i, k) in ["a", "z1", "z2", "z3"].iter().enumerate() {
+        let mut t = mgr.begin();
+        t.put(ROWS, key(k), vec![i as u8]);
+        t.commit().unwrap();
+    }
+    let err = old.commit().unwrap_err();
+    assert_eq!(
+        err.state,
+        SqlState::SERIALIZATION_FAILURE,
+        "key read before"
+    );
+
+    let mut old = serializable(&mgr);
+    old.scan_prefix(ROWS, &key("p")).unwrap();
+    old.put(ROWS, key("b"), b"old".to_vec());
+    let mut p = key("p");
+    p.extend_from_slice(&key("1"));
+    for k in [p, key("z4"), key("z5")] {
+        let mut t = mgr.begin();
+        t.put(ROWS, k, b"x".to_vec());
+        t.commit().unwrap();
+    }
+    let err = old.commit().unwrap_err();
+    assert_eq!(
+        err.state,
+        SqlState::SERIALIZATION_FAILURE,
+        "prefix read before"
+    );
+
+    let mut old = mgr.begin();
+    old.put(ROWS, key("w"), b"1".to_vec());
+    let mut t = mgr.begin();
+    t.put(ROWS, key("w"), b"2".to_vec());
+    t.commit().unwrap();
+    for k in ["z6", "z7"] {
+        let mut t = mgr.begin();
+        t.put(ROWS, key(k), b"x".to_vec());
+        t.commit().unwrap();
+    }
+    let err = old.commit().unwrap_err();
+    assert_eq!(err.state, SqlState::SERIALIZATION_FAILURE, "write-write");
+
+    // Nothing it depends on changed: commits even though it is old.
+    let mut old = serializable(&mgr);
+    old.get(ROWS, &key("nobody")).unwrap();
+    old.put(ROWS, key("c"), b"ok".to_vec());
+    for k in ["z8", "z9"] {
+        let mut t = mgr.begin();
+        t.put(ROWS, key(k), b"x".to_vec());
+        t.commit().unwrap();
+    }
+    old.commit().unwrap();
+}
+
+#[test]
+fn serializable_on_fjall() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _clock) = Env::sim(7, 1_000_000);
+    let mgr = TxnManager::open(Arc::new(FjallEngine::open(dir.path()).unwrap()), env).unwrap();
+    assert!(!write_skew(&mgr, Isolation::Serializable));
 }

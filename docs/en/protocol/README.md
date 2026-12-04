@@ -68,8 +68,9 @@ sequenceDiagram
   - `server_version` and the other read-only parameters fail with `55P02`.
   - Any `client_encoding` other than UTF8 fails with `0A000`.
 - **Isolation level:**
-  - `BEGIN ISOLATION LEVEL READ COMMITTED | REPEATABLE READ` runs under snapshot isolation.
-  - `SERIALIZABLE` is refused (`0A000`) until step 6, rather than silently weakened.
+  - `BEGIN ISOLATION LEVEL READ COMMITTED | REPEATABLE READ` runs under snapshot isolation; `SERIALIZABLE` adds read validation ([Transactions](/en/architecture/transactions.md)).
+  - `SET TRANSACTION`, `SET SESSION CHARACTERISTICS AS TRANSACTION`, `default_transaction_isolation` and `SHOW transaction_isolation` behave as in PostgreSQL. Changing the level after the first query fails with `25001`.
+  - `READ ONLY` transactions (and `default_transaction_read_only`) refuse writes and DDL with `25006`. `DEFERRABLE` is not parsed yet; it is not needed, since read-only serializable transactions never fail.
 - **Not yet supported:**
   - portal row limits (`max_rows`): every row is sent at once;
   - `CancelRequest`;

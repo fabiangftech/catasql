@@ -110,8 +110,14 @@ pub enum TxnStatus {
 
 enum TxnState<E: KvEngine> {
     Idle,
-    Active(Transaction<E>),
+    Active(Box<Active<E>>),
     Failed,
+}
+
+/// An open transaction block.
+struct Active<E: KvEngine> {
+    txn: Transaction<E>,
+    modes: settings::ActiveModes,
 }
 
 /// A client session. Not thread-safe by design: one session per connection.
@@ -234,8 +240,8 @@ impl<E: KvEngine> Session<E> {
                 Some(columns) => no_params(columns),
                 None => match &self.state {
                     TxnState::Failed => return Err(failed_txn_error()),
-                    TxnState::Active(txn) => {
-                        catasql_planner::describe(s, &exec::TxnCatalog(txn), declared)?
+                    TxnState::Active(a) => {
+                        catasql_planner::describe(s, &exec::TxnCatalog(&a.txn), declared)?
                     }
                     TxnState::Idle => {
                         let txn = self.db.txns.begin();
@@ -266,6 +272,12 @@ impl<E: KvEngine> Session<E> {
         self.execute_statement(stmt, &types, params)
     }
 
+    fn begin(&self, modes: settings::TxnModes) -> Transaction<E> {
+        let mut txn = self.db.txns.begin();
+        txn.set_isolation(modes.level.isolation());
+        txn
+    }
+
     fn execute_statement(
         &mut self,
         stmt: &Statement,
@@ -274,18 +286,21 @@ impl<E: KvEngine> Session<E> {
     ) -> Result<Output> {
         match stmt {
             Statement::StartTransaction { modes, .. } => {
-                if let Err(e) = settings::check_modes(modes) {
-                    self.fail();
-                    return Err(e);
-                }
+                // PostgreSQL only warns about a nested BEGIN; its modes are ignored.
                 if let TxnState::Idle = self.state {
-                    self.state = TxnState::Active(self.db.txns.begin());
+                    let modes = settings::apply_modes(self.settings.default_modes(), modes)?;
+                    self.state = TxnState::Active(Box::new(Active {
+                        txn: self.begin(modes),
+                        modes: settings::ActiveModes {
+                            modes,
+                            queried: false,
+                        },
+                    }));
                 }
-                // PostgreSQL only warns about a nested BEGIN.
                 Ok(Output::command("BEGIN"))
             }
             Statement::Commit { .. } => match std::mem::replace(&mut self.state, TxnState::Idle) {
-                TxnState::Active(txn) => txn.commit().map(|_| Output::command("COMMIT")),
+                TxnState::Active(a) => a.txn.commit().map(|_| Output::command("COMMIT")),
                 TxnState::Failed => Ok(Output::command("ROLLBACK")),
                 TxnState::Idle => Ok(Output::command("COMMIT")),
             },
@@ -304,29 +319,42 @@ impl<E: KvEngine> Session<E> {
                 if let TxnState::Failed = self.state {
                     return Err(failed_txn_error());
                 }
-                if let Some(result) = self.settings.execute(stmt) {
+                let active = match &mut self.state {
+                    TxnState::Active(a) => Some(&mut a.modes),
+                    _ => None,
+                };
+                if let Some(result) = self.settings.execute(stmt, active) {
                     if result.is_err() {
                         self.fail();
                     }
                     return result;
                 }
-                let ctx = exec::Context {
+                let mut ctx = exec::Context {
                     user: &self.user,
                     database: &self.database,
                     types,
                     params,
+                    read_only: false,
                 };
                 match &mut self.state {
                     TxnState::Failed => Err(failed_txn_error()),
-                    TxnState::Active(txn) => {
-                        let result = exec::run(txn, stmt, &ctx);
+                    TxnState::Active(a) => {
+                        if !a.modes.queried {
+                            // The level is final from the first query on.
+                            a.modes.queried = true;
+                            a.txn.set_isolation(a.modes.modes.level.isolation());
+                        }
+                        ctx.read_only = a.modes.modes.read_only;
+                        let result = exec::run(&mut a.txn, stmt, &ctx);
                         if result.is_err() {
                             self.fail();
                         }
                         result
                     }
                     TxnState::Idle => {
-                        let mut txn = self.db.txns.begin();
+                        let modes = self.settings.default_modes();
+                        ctx.read_only = modes.read_only;
+                        let mut txn = self.begin(modes);
                         let output = exec::run(&mut txn, stmt, &ctx)?;
                         txn.commit()?;
                         Ok(output)
