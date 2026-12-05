@@ -39,6 +39,9 @@ impl Default for TxnOptions {
     }
 }
 
+/// A group commit slower than this is reported on stderr.
+const SLOW_COMMIT_MS: u64 = 50;
+
 pub(crate) struct CommitRequest {
     pub(crate) read_ts: Timestamp,
     pub(crate) writes: WriteSet,
@@ -266,7 +269,18 @@ fn commit_group<E: KvEngine>(
             mvcc::last_commit_key(),
             ts.raw().to_be_bytes().to_vec(),
         );
-        if let Err(e) = shared.engine.write_batch(batch, Durability::Sync) {
+        let started = env.clock.now_millis();
+        let written = shared.engine.write_batch(batch, Durability::Sync);
+        let took = env.clock.now_millis().saturating_sub(started);
+        if took >= SLOW_COMMIT_MS {
+            // Until structured logging lands (CATASQL_LOG), stderr.
+            eprintln!(
+                "catasqld: slow commit: {took} ms for a group of {} ({})",
+                outcomes.len(),
+                shared.engine.pressure()
+            );
+        }
+        if let Err(e) = written {
             // fsyncgate policy: never retry a failed fsync. Refuse all further
             // commits; recovery replays the journal on restart.
             shared.poisoned.store(true, Ordering::Release);

@@ -59,3 +59,10 @@ debug = false
 
 [profile.release]
 debug = "line-tables-only"
+
+# lsm-tree 3.1.10 with one change: memtables released by version maintenance
+# are freed after the version lock is released (vendor/lsmtree, see
+# "CataSQL patch" in src/version/super_version.rs). Freeing one under the
+# lock stalled every commit for ~200 ms at each memtable rotation.
+[patch.crates-io]
+lsm-tree = { path = "vendor/lsmtree" }

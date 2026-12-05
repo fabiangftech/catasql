@@ -38,6 +38,10 @@ pub struct FjallOptions {
     pub worker_threads: Option<usize>,
     /// Journal size that forces memtable flushes (fjall's default is 512 MiB).
     pub max_journal_bytes: u64,
+    /// Memtable size that triggers a flush (fjall's default is 64 MiB).
+    /// Fixed when a keyspace is created: it does not change for existing
+    /// data directories.
+    pub memtable_bytes: u64,
 }
 
 impl Default for FjallOptions {
@@ -46,6 +50,7 @@ impl Default for FjallOptions {
             cache_bytes: 32 << 20,
             worker_threads: None,
             max_journal_bytes: 512 << 20,
+            memtable_bytes: 64 << 20,
         }
     }
 }
@@ -85,8 +90,10 @@ impl FjallEngine {
         let trees = Keyspace::ALL
             .iter()
             .map(|ks| {
-                db.keyspace(ks.name(), KeyspaceCreateOptions::default)
-                    .map_err(io_err)
+                db.keyspace(ks.name(), || {
+                    KeyspaceCreateOptions::default().max_memtable_size(options.memtable_bytes)
+                })
+                .map_err(io_err)
             })
             .collect::<Result<Vec<_>>>()?;
         let trees: [fjall::Keyspace; Keyspace::ALL.len()] = trees
@@ -164,6 +171,22 @@ impl KvEngine for FjallEngine {
             }
         }
         fb.commit().map_err(io_err)
+    }
+
+    fn pressure(&self) -> String {
+        let mut out = format!(
+            "journals {}, write buffer {} MiB, flushes queued {}",
+            self.db.journal_count(),
+            self.db.write_buffer_size() >> 20,
+            self.db.outstanding_flushes(),
+        );
+        for (ks, tree) in Keyspace::ALL.iter().zip(self.trees.iter()) {
+            let (sealed, l0) = (tree.sealed_memtable_count(), tree.tree.l0_run_count());
+            if sealed > 0 || l0 > 0 {
+                out.push_str(&format!("; {} sealed {sealed} l0 {l0}", ks.name()));
+            }
+        }
+        out
     }
 }
 

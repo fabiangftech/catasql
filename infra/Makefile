@@ -15,9 +15,16 @@ STACK    ?= check
 SCENARIO ?= $(STACK)
 # Extra environment for that script, e.g. RUN_ENV="SYSTEMS=catasql RUNS=5".
 RUN_ENV  ?=
+# Extra environment for the server's setup script (two-node stacks), e.g.
+# SERVER_ENV="DATA_FS=xfs".
+SERVER_ENV ?=
 # A git ref also built on the server (into target/base), for A/B runs.
 BASE_REF ?=
-RUN_ID   ?= $(shell date -u +%Y%m%d%H%M%S)
+# Expanded once: a recursive `?=` re-ran `date` on every use, so `up` and
+# `down` could get different ids across a second boundary and leave a run up.
+ifndef RUN_ID
+RUN_ID   := $(shell date -u +%Y%m%d%H%M%S)
+endif
 RUN_DIR  := $(CURDIR)/runs/$(RUN_ID)
 TF       := terraform -chdir=stacks/$(STACK)
 STATE    := -state=$(RUN_DIR)/terraform.tfstate
@@ -74,7 +81,7 @@ run:
 	  if [ -n "$(BASE_REF)" ]; then \
 	    (cd .. && git archive --prefix=base/ $(BASE_REF)) | ssh $(SRV_OPTS) ubuntu@$$srv 'tar -xf - -C catasql' || exit 1; \
 	  fi && \
-	  ssh $(SRV_OPTS) ubuntu@$$srv 'cd catasql && SCENARIO=$(SCENARIO) ./infra/scripts/$(STACK)-server.sh' 2>&1 | tee $(RUN_DIR)/server.log \
+	  ssh $(SRV_OPTS) ubuntu@$$srv 'cd catasql && SCENARIO=$(SCENARIO) $(SERVER_ENV) ./infra/scripts/$(STACK)-server.sh' 2>&1 | tee $(RUN_DIR)/server.log \
 	    || exit 1; \
 	  srv_env="CATASQL_HOST=$$(cat $(RUN_DIR)/server_private_ip)"; \
 	fi; \

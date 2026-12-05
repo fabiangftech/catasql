@@ -17,7 +17,7 @@ echo "== system packages"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config postgresql-16 >/dev/null
 sudo systemctl stop postgresql
-PROFILE=; [ "${SCENARIO:-bench}" = profile ] && PROFILE=1
+PROFILE=; [ "${SCENARIO:-bench}" = profile ] || [ -n "${TRACE:-}" ] && PROFILE=1
 if [ -n "$PROFILE" ]; then
   echo "== perf"
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" >/dev/null \
@@ -27,14 +27,24 @@ if [ -n "$PROFILE" ]; then
   perf --version
 fi
 
-echo "== local NVMe at /data"
+# DATA_FS picks the file system (ext4 or xfs); DATA_MOUNT adds mount options
+# (e.g. data=writeback for ext4). Both systems share it.
+DATA_FS=${DATA_FS:-ext4}
+DATA_MOUNT=${DATA_MOUNT:+,$DATA_MOUNT}
+echo "== local NVMe at /data ($DATA_FS, noatime$DATA_MOUNT)"
 disk=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/{print $1; exit}')
 [ -n "$disk" ] || { echo "no instance-store disk"; lsblk; exit 1; }
 if ! mountpoint -q /data; then
-  sudo mkfs.ext4 -q -F "$disk"
+  case $DATA_FS in
+    ext4) sudo mkfs.ext4 -q -F "$disk" ;;
+    xfs) command -v mkfs.xfs >/dev/null || sudo apt-get install -y -qq xfsprogs >/dev/null
+         sudo mkfs.xfs -q -f "$disk" ;;
+    *) echo "unknown DATA_FS=$DATA_FS"; exit 1 ;;
+  esac
   sudo mkdir -p /data
-  sudo mount -o noatime "$disk" /data
+  sudo mount -o "noatime$DATA_MOUNT" "$disk" /data
 fi
+findmnt -no FSTYPE,OPTIONS /data
 sudo chown ubuntu:ubuntu /data
 
 echo "== hardware record"

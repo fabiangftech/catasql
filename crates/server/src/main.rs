@@ -64,6 +64,10 @@ struct Args {
     /// Tuning: journal size in MiB that forces memtable flushes (default 512).
     #[arg(long, env = "CATASQL_JOURNAL_MB", hide = true, default_value_t = 512)]
     journal_mb: u64,
+    /// Tuning: memtable size in MiB that triggers a flush (default 64; only
+    /// applies to a new data directory).
+    #[arg(long, env = "CATASQL_MEMTABLE_MB", hide = true, default_value_t = 64)]
+    memtable_mb: u64,
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -137,6 +141,7 @@ fn main() {
         cache_bytes: args.cache_mb << 20,
         worker_threads: args.storage_threads,
         max_journal_bytes: args.journal_mb << 20,
+        memtable_bytes: args.memtable_mb << 20,
     };
     let engine = FjallEngine::open_with(&args.data_dir, options).unwrap_or_else(|e| fail(e));
     let db = Database::open(Arc::new(engine), Env::real()).unwrap_or_else(|e| fail(e));

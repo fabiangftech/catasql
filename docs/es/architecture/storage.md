@@ -28,6 +28,10 @@ pub enum Durability { Sync, Buffered }
 | Disco simulado sobre el backend en memoria | DST (pierde los datos no sincronizados ante un crash) | `storage/sim` |
 | RocksDB | Alternativa de respaldo, evaluada si fjall no pasa la aceptación | `storage/rocksdb` |
 
+**`lsm-tree` parcheado.** El workspace compila fjall contra una copia de `lsm-tree` 3.1.10 en `vendor/lsmtree` (`[patch.crates-io]` en el `Cargo.toml` raíz), con un solo cambio, marcado "CataSQL patch" en `src/version/super_version.rs`. Cuando fjall rota una memtable, el mantenimiento de versiones descarta super versiones viejas, y una de ellas puede tener la última referencia a una memtable ya escrita a disco. Liberarla recorre un skiplist con todas las escrituras de los últimos 64 MiB, lo que tarda unos 200 ms. El original lo hace con el lock de versiones del árbol tomado, y toda escritura necesita ese lock, así que todos los commits se frenaban en cada rotación. El parche pasa esas versiones a un hilo de fondo, que las libera después de soltar el lock. En las máquinas del benchmark esto bajó la latencia p99.9 de commit a 9.000 updates/s de 332 ms a 5,2 ms. La copia se elimina cuando el cambio llegue al original.
+
+El secuenciador registra cada grupo de commit cuyo `write_batch` tarda 50 ms o más (`catasqld: slow commit: …`), con el estado de fjall en ese momento (`KvEngine::pressure`: journals, write buffer, flushes en cola, memtables selladas y runs de L0 por keyspace).
+
 ## Keyspaces y layout de claves
 
 Todas las claves usan una **codificación de tuplas memcomparable**:

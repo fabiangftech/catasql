@@ -90,6 +90,7 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `transaction`: `Transaction::catalog_version()`, the commit timestamp of the last `Meta` write (`None` if this transaction wrote `Meta` or the catalog changed after its snapshot). Everything cached from the catalog is keyed by it.
   - `planner::plan_generic`: `$n` stays `Expr::Param`; `Access::Get`/`Index` hold key expressions, resolved per execution by `planner::key_values`. `executor`: `Prepared` caches its generic plan and the session caches its `Principal`, both per catalog version (`exec::plan_for`, `principal_for`); `EXPLAIN` and `LIMIT $n` are planned every time.
   - `storage`: `FjallOptions` (block cache `CATASQL_CACHE_MB`, hidden `CATASQL_STORAGE_THREADS`/`CATASQL_JOURNAL_MB`); snapshot reads go to the trees at the snapshot's seqno (no per-iterator registration); commits use `fdatasync`. `catasqld` uses mimalloc.
+  - Write stalls: `vendor/lsmtree` is `lsm-tree` 3.1.10 patched (`[patch.crates-io]`) to free memtables released by version maintenance off the version lock; it took p99.9 at 9,000 updates/s from 332 ms to 5.2 ms (PostgreSQL: 4.3 ms). The sequencer logs groups slower than 50 ms (`slow commit`). `tune.sh` takes fixed-rate cases (`update:16@9000`) and `TRACE=1`.
 
 The other crates are documented stubs. v0.1 steps 1–9 are done; next comes the work on the baseline findings and the v0.1 exit criteria.
 

@@ -1,0 +1,6 @@
+# A/B: lsm-tree patch (free released memtables off the version lock)
+# run 20261205165001, bench stack (i4i.2xlarge server, c7i.2xlarge loadgen), 60 s per cell
+# base = c297657; TPS for update:64 and tpcb:64, p99.9 ms for fixed-rate cases
+config             update:64         tpcb:64  update:16@9000 update:64@20000
+base                   31317            4056        332.4 ms        384.8 ms
+patched                31998            4179          5.2 ms         47.0 ms

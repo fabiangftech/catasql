@@ -28,6 +28,10 @@ pub enum Durability { Sync, Buffered }
 | Simulated disk on top of the memory backend | DST (loses unsynced data on crash) | `storage/sim` |
 | RocksDB | Fallback, evaluated if fjall fails acceptance | `storage/rocksdb` |
 
+**Patched `lsm-tree`.** The workspace builds fjall against a copy of `lsm-tree` 3.1.10 in `vendor/lsmtree` (`[patch.crates-io]` in the root `Cargo.toml`), with one change, marked "CataSQL patch" in `src/version/super_version.rs`. When fjall rotates a memtable, version maintenance drops old super versions, and one of them can hold the last reference to a flushed memtable. Freeing it walks a skiplist of every write in the last 64 MiB, which takes about 200 ms. Upstream does it under the tree's version lock, and every write needs that lock, so all commits stalled at each rotation. The patch hands those versions to a background thread, which frees them after the lock is released. On the bench machines this took the p99.9 commit latency at 9,000 updates/s from 332 ms to 5.2 ms. The copy goes away once the change is upstream.
+
+The sequencer logs every commit group whose `write_batch` takes 50 ms or more (`catasqld: slow commit: …`), with fjall's state at that moment (`KvEngine::pressure`: journals, write buffer, queued flushes, sealed memtables and L0 runs per keyspace).
+
 ## Keyspaces and key layout
 
 All keys use a **memcomparable tuple encoding**:

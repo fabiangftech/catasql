@@ -228,6 +228,12 @@ pub trait KvEngine: Send + Sync + 'static {
     /// Applies the whole batch atomically. With [`Durability::Sync`] it is on
     /// stable storage when this returns.
     fn write_batch(&self, batch: WriteBatch, durability: Durability) -> Result<()>;
+
+    /// One line about the engine's write pressure (queued flushes, level-0
+    /// runs, journals), for diagnosing slow commits. Empty if not tracked.
+    fn pressure(&self) -> String {
+        String::new()
+    }
 }
 
 #[cfg(test)]
