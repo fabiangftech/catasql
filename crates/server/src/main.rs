@@ -45,6 +45,13 @@ struct Args {
     /// Client authentication. `trust` is for local development only.
     #[arg(long, env = "CATASQL_AUTH", value_enum, default_value = "scram")]
     auth: Auth,
+    /// Tuning: threads serving connections (default: one per CPU).
+    #[arg(long, env = "CATASQL_IO_THREADS", hide = true)]
+    io_threads: Option<usize>,
+    /// Tuning: Tokio's `event_interval`, how many tasks a thread runs between
+    /// checks for ready sockets (default 61).
+    #[arg(long, env = "CATASQL_EVENT_INTERVAL", hide = true)]
+    event_interval: Option<u32>,
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -129,11 +136,15 @@ fn main() {
         eprintln!("catasqld: WARNING: --auth trust accepts any client without a password");
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("catasql-io")
-        .build()
-        .unwrap_or_else(|e| fail(e));
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_name("catasql-io");
+    if let Some(n) = args.io_threads {
+        builder.worker_threads(n.max(1));
+    }
+    if let Some(n) = args.event_interval {
+        builder.event_interval(n.max(1));
+    }
+    let runtime = builder.build().unwrap_or_else(|e| fail(e));
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(&args.listen)
             .await

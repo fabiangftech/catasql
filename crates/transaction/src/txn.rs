@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use catasql_core::{Error, Result, SqlState, Timestamp};
+use catasql_core::{Result, Timestamp};
 use catasql_storage::{KeyRange, Keyspace, KvEngine, KvSnapshot};
 
 use crate::mvcc;
 use crate::sequencer::{CommitRequest, Shared};
+use crate::ticket::CommitTicket;
 
 /// Buffered write: `Some(value)` = put, `None` = delete.
 pub(crate) type WriteSet = BTreeMap<(Keyspace, Vec<u8>), Option<Vec<u8>>>;
@@ -166,9 +166,17 @@ impl<E: KvEngine> Transaction<E> {
     /// Errors: `40001` on a conflict (retry the whole transaction), `58030` if
     /// storage failed (the process should restart and recover).
     pub fn commit(self) -> Result<Timestamp> {
+        self.commit_ticket().wait()
+    }
+
+    /// Hands the transaction to the sequencer and returns at once. The
+    /// [`CommitTicket`] resolves like [`commit`](Self::commit) once the
+    /// group is durable: async servers await it instead of parking a thread
+    /// during the fsync.
+    pub fn commit_ticket(self) -> CommitTicket {
         if self.writes.is_empty() {
             // Nothing to order: the snapshot was consistent (see [`Isolation`]).
-            return Ok(self.read_ts);
+            return CommitTicket::ready(Ok(self.read_ts));
         }
         let reads = self
             .reads
@@ -176,19 +184,16 @@ impl<E: KvEngine> Transaction<E> {
             .unwrap_or_else(|e| e.into_inner())
             .into_iter()
             .collect();
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let (reply, ticket) = CommitTicket::channel();
         let request = CommitRequest {
             read_ts: self.read_ts,
             writes: self.writes,
             reads,
-            reply: reply_tx,
+            reply,
         };
-        self.shared.submit(request)?;
-        reply_rx.recv().map_err(|_| {
-            Error::new(
-                SqlState::IO_ERROR,
-                "commit sequencer stopped before replying",
-            )
-        })?
+        match self.shared.submit(request) {
+            Ok(()) => ticket,
+            Err(e) => CommitTicket::ready(Err(e)),
+        }
     }
 }

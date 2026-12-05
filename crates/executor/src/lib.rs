@@ -21,7 +21,7 @@ use catasql_core::{Env, Error, Result, SqlState};
 use catasql_parser::ast::Statement;
 use catasql_planner::Described;
 use catasql_storage::KvEngine;
-use catasql_transaction::{Transaction, TxnManager};
+use catasql_transaction::{CommitTicket, Transaction, TxnManager};
 
 pub use catasql_catalog;
 pub use catasql_planner::Described as Description;
@@ -130,6 +130,56 @@ impl Output {
     }
 }
 
+/// A statement that has run but may still be committing: autocommit
+/// statements and `COMMIT` hand their transaction to the sequencer and
+/// return at once. The statement is only done, and its effects visible,
+/// once the commit is durable: [`wait`](Self::wait) for it, or `.await` the
+/// pending value (async servers, which then hold no thread during the fsync).
+#[must_use = "the statement is done only once its commit resolves"]
+#[derive(Debug)]
+pub struct Pending {
+    output: Output,
+    commit: Option<CommitTicket>,
+}
+
+impl Pending {
+    fn done(output: Output) -> Self {
+        Self {
+            output,
+            commit: None,
+        }
+    }
+
+    fn commit(output: Output, ticket: CommitTicket) -> Self {
+        Self {
+            output,
+            commit: Some(ticket),
+        }
+    }
+
+    /// Blocks until the commit (if any) is durable.
+    pub fn wait(self) -> Result<Output> {
+        if let Some(ticket) = self.commit {
+            ticket.wait()?;
+        }
+        Ok(self.output)
+    }
+}
+
+impl std::future::IntoFuture for Pending {
+    type Output = Result<Output>;
+    type IntoFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Output>> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            if let Some(ticket) = self.commit {
+                ticket.await?;
+            }
+            Ok(self.output)
+        })
+    }
+}
+
 /// Transaction state of a session, as reported in PostgreSQL's
 /// `ReadyForQuery` (`I`, `T`, `E`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,12 +259,29 @@ impl<E: KvEngine> Session<E> {
         };
         let mut outputs = Vec::with_capacity(statements.len());
         for stmt in &statements {
-            match self.execute_statement(stmt, &[], &[]) {
+            match self.start(stmt).and_then(Pending::wait) {
                 Ok(o) => outputs.push(o),
                 Err(e) => return (outputs, Some(e)),
             }
         }
         (outputs, None)
+    }
+
+    /// Parses `;`-separated statements, to run one by one with
+    /// [`start`](Self::start). A syntax error aborts an open transaction.
+    pub fn parse_script(&mut self, sql: &str) -> Result<Vec<Statement>> {
+        let result = catasql_parser::parse(sql);
+        if result.is_err() {
+            self.fail();
+        }
+        result
+    }
+
+    /// Runs one statement of a script (simple query protocol). Wait for the
+    /// returned [`Pending`] before the next statement: its commit must be
+    /// visible to it.
+    pub fn start(&mut self, stmt: &Statement) -> Result<Pending> {
+        self.execute_statement(stmt, &[], &[])
     }
 
     /// An error inside an explicit transaction aborts it.
@@ -284,8 +351,14 @@ impl<E: KvEngine> Session<E> {
     /// Executes a prepared statement with bound parameter values (already
     /// decoded; [`Prepared::description`] gives their types).
     pub fn execute_prepared(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Output> {
+        self.start_prepared(prepared, params)?.wait()
+    }
+
+    /// [`execute_prepared`](Self::execute_prepared) without waiting for the
+    /// commit: see [`Pending`].
+    pub fn start_prepared(&mut self, prepared: &Prepared, params: &[Value]) -> Result<Pending> {
         let Some(stmt) = &prepared.statement else {
-            return Ok(Output::command("EMPTY"));
+            return Ok(Pending::done(Output::command("EMPTY")));
         };
         let types: Vec<Option<DataType>> = prepared
             .description
@@ -318,7 +391,7 @@ impl<E: KvEngine> Session<E> {
         stmt: &Statement,
         types: &[Option<DataType>],
         params: &[Value],
-    ) -> Result<Output> {
+    ) -> Result<Pending> {
         match stmt {
             Statement::StartTransaction { modes, .. } => {
                 // PostgreSQL only warns about a nested BEGIN; its modes are ignored.
@@ -332,12 +405,17 @@ impl<E: KvEngine> Session<E> {
                         },
                     }));
                 }
-                Ok(Output::command("BEGIN"))
+                Ok(Pending::done(Output::command("BEGIN")))
             }
+            // The session is idle again right away, whatever the commit's
+            // outcome: a failed COMMIT ends the transaction too.
             Statement::Commit { .. } => match std::mem::replace(&mut self.state, TxnState::Idle) {
-                TxnState::Active(a) => a.txn.commit().map(|_| Output::command("COMMIT")),
-                TxnState::Failed => Ok(Output::command("ROLLBACK")),
-                TxnState::Idle => Ok(Output::command("COMMIT")),
+                TxnState::Active(a) => Ok(Pending::commit(
+                    Output::command("COMMIT"),
+                    a.txn.commit_ticket(),
+                )),
+                TxnState::Failed => Ok(Pending::done(Output::command("ROLLBACK"))),
+                TxnState::Idle => Ok(Pending::done(Output::command("COMMIT"))),
             },
             Statement::Rollback { savepoint, .. } => {
                 if savepoint.is_some() {
@@ -348,7 +426,7 @@ impl<E: KvEngine> Session<E> {
                     ));
                 }
                 self.state = TxnState::Idle;
-                Ok(Output::command("ROLLBACK"))
+                Ok(Pending::done(Output::command("ROLLBACK")))
             }
             _ => {
                 if let TxnState::Failed = self.state {
@@ -359,7 +437,7 @@ impl<E: KvEngine> Session<E> {
                     if result.is_err() {
                         self.fail();
                     }
-                    return result;
+                    return result.map(Pending::done);
                 }
                 if let Statement::Discard { .. } = stmt {
                     // DISCARD ALL includes SET SESSION AUTHORIZATION DEFAULT.
@@ -375,7 +453,7 @@ impl<E: KvEngine> Session<E> {
                     if result.is_err() {
                         self.fail();
                     }
-                    return result;
+                    return result.map(Pending::done);
                 }
                 let mut ctx = exec::Context {
                     identity: &self.identity,
@@ -397,15 +475,14 @@ impl<E: KvEngine> Session<E> {
                         if result.is_err() {
                             self.fail();
                         }
-                        result
+                        result.map(Pending::done)
                     }
                     TxnState::Idle => {
                         let modes = self.settings.default_modes();
                         ctx.read_only = modes.read_only;
                         let mut txn = self.begin(modes);
                         let output = exec::run(&mut txn, stmt, &ctx)?;
-                        txn.commit()?;
-                        Ok(output)
+                        Ok(Pending::commit(output, txn.commit_ticket()))
                     }
                 }
             }

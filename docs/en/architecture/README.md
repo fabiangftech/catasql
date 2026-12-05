@@ -101,9 +101,9 @@ sequenceDiagram
 
 | Thread / task | Runtime | Role |
 |---|---|---|
-| Connection tasks | Tokio multi-thread | Protocol, parsing, planning, execution of reads |
+| Connection tasks | Tokio multi-thread | Protocol, parsing, planning, execution, fjall reads. A commit is handed to the sequencer and awaited (`CommitTicket`) without holding a thread |
 | Commit sequencer | Dedicated OS thread | OCC validation, offset assignment, group commit, fsync |
-| Storage I/O | Dedicated pool / `spawn_blocking` | fjall reads and compactions |
+| Storage maintenance | fjall's worker threads | Memtable flushes and compactions |
 | Dispatcher | Tokio | Wakes subscribers and long-polls, feeds connectors |
 | Scheduler | Tokio | Timers, jobs, TTL, retry/backoff wake-ups |
 | Analytics pool | Rayon | Parallel scans, batch rule evaluation |

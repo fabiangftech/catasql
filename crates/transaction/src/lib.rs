@@ -25,7 +25,9 @@
 mod mvcc;
 mod recent;
 mod sequencer;
+mod ticket;
 mod txn;
 
 pub use sequencer::{TxnManager, TxnOptions};
+pub use ticket::CommitTicket;
 pub use txn::{Isolation, Transaction};

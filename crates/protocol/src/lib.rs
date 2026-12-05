@@ -2,12 +2,16 @@
 //!
 //! - **Startup:** SCRAM-SHA-256 against the roles in the catalog
 //!   ([`catasql_security`]), or `trust` for local development.
-//! - **Simple query:** each connection owns one executor [`Session`]; SQL
-//!   runs on a blocking thread because commits wait for fsync.
+//! - **Simple query:** each connection owns one executor [`Session`]. SQL
+//!   runs on the connection's task; a commit is awaited (the sequencer's
+//!   group fsync) without holding a thread.
 //! - **Extended query:** Parse/Describe infer `$n` parameter types from
 //!   context; Bind/Execute decode parameters (text or binary) and honour the
 //!   requested result formats. Portal suspension (`max_rows`) is not
 //!   supported yet. The CataSQL streaming extension comes in v0.2.
+//!
+//! - **Output:** responses are buffered and flushed once the client has no
+//!   more pipelined input, as PostgreSQL does ([`socket`]).
 //!
 //! Errors keep their SQLSTATE. `ReadyForQuery` reports the session's real
 //! transaction state (`I`, `T`, `E`), including after a failed `COMMIT`.
@@ -15,6 +19,7 @@
 mod auth;
 mod encode;
 mod handler;
+mod socket;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -70,7 +75,7 @@ pub async fn serve<E: KvEngine>(
                 let handlers = Arc::clone(&handlers);
                 tokio::spawn(async move {
                     let _ = peer;
-                    let _ = pgwire::tokio::process_socket(socket, None, handlers).await;
+                    let _ = socket::process(socket, handlers).await;
                 });
             }
             () = &mut shutdown => return Ok(()),

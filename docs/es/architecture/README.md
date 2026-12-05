@@ -101,9 +101,9 @@ sequenceDiagram
 
 | Hilo / tarea | Runtime | Rol |
 |---|---|---|
-| Tareas de conexión | Tokio multi-thread | Protocolo, parsing, planificación, ejecución de lecturas |
+| Tareas de conexión | Tokio multi-thread | Protocolo, parsing, planificación, ejecución, lecturas de fjall. Un commit se entrega al secuenciador y se espera (`CommitTicket`) sin ocupar un hilo |
 | Secuenciador de commits | Hilo dedicado del SO | Validación OCC, asignación de offsets, group commit, fsync |
-| E/S de almacenamiento | Pool dedicado / `spawn_blocking` | Lecturas y compactaciones de fjall |
+| Mantenimiento del almacenamiento | Hilos de trabajo de fjall | Flushes de memtables y compactaciones |
 | Dispatcher | Tokio | Despierta suscriptores y long-polls, alimenta conectores |
 | Scheduler | Tokio | Timers, jobs, TTL, activaciones de reintento/backoff |
 | Pool analítico | Rayon | Scans paralelos, evaluación de reglas por lotes |

@@ -15,7 +15,9 @@ catasql-security.workspace = true
 catasql-storage.workspace = true
 futures = "0.3"
 pgwire = { version = "0.42.3", default-features = false, features = ["server-api-ring"] }
-tokio = { version = "1", features = ["net", "rt", "sync", "macros"] }
+tokio = { version = "1", features = ["net", "rt", "sync", "macros", "time"] }
+# Same version as pgwire, whose Framed socket the connection loop rebuilds.
+tokio-util = { version = "0.7.20", features = ["codec"] }
 
 [lints]
 workspace = true

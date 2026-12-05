@@ -15,6 +15,7 @@ use catasql_storage::{Durability, Keyspace, KvEngine, KvSnapshot, WriteBatch};
 
 use crate::mvcc;
 use crate::recent::RecentWrites;
+use crate::ticket::Reply;
 use crate::txn::{ReadCheck, Transaction, WriteSet};
 
 /// Upper bound on transactions per group commit.
@@ -42,7 +43,7 @@ pub(crate) struct CommitRequest {
     pub(crate) read_ts: Timestamp,
     pub(crate) writes: WriteSet,
     pub(crate) reads: Vec<ReadCheck>,
-    pub(crate) reply: SyncSender<Result<Timestamp>>,
+    pub(crate) reply: Reply,
 }
 
 enum Msg {
@@ -205,15 +206,14 @@ fn commit_group<E: KvEngine>(
 ) {
     if shared.poisoned.load(Ordering::Acquire) {
         for req in group {
-            let _ = req.reply.send(Err(poisoned_error()));
+            req.reply.send(Err(poisoned_error()));
         }
         return;
     }
 
     let snap = shared.engine.snapshot();
     let mut batch = WriteBatch::new();
-    let mut outcomes: Vec<(SyncSender<Result<Timestamp>>, Result<Timestamp>)> =
-        Vec::with_capacity(group.len());
+    let mut outcomes: Vec<(Reply, Result<Timestamp>)> = Vec::with_capacity(group.len());
     let mut last_ts = None;
 
     for req in group {
@@ -259,14 +259,14 @@ fn commit_group<E: KvEngine>(
             for (reply, outcome) in outcomes {
                 // Conflicts keep their own error; would-be commits get the I/O error.
                 let err = outcome.err().unwrap_or_else(|| e.clone());
-                let _ = reply.send(Err(err));
+                reply.send(Err(err));
             }
             return;
         }
         shared.visible.store(ts.raw(), Ordering::Release);
     }
     for (reply, outcome) in outcomes {
-        let _ = reply.send(outcome);
+        reply.send(outcome);
     }
 }
 

@@ -305,6 +305,7 @@ dependencies = [
  "futures",
  "pgwire",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

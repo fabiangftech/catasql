@@ -30,7 +30,7 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
 
 - Step 4a (wire, simple query) is done:
   - `crates/security`: roles stored as MVCC rows (`m ‖ "role" ‖ name`) with SCRAM-SHA-256 verifiers (salt, iterations, StoredKey, ServerKey); salts from the OS CSPRNG (`ring`).
-  - `crates/protocol`: pgwire 0.42 (`server-api-ring`) handlers; one executor `Session` per connection in pgwire's session extensions; SQL runs in `spawn_blocking` (commits wait for fsync); errors keep SQLSTATE; `ReadyForQuery` uses the session's real transaction state.
+  - `crates/protocol`: pgwire 0.42 (`server-api-ring`) handlers; one executor `Session` per connection in pgwire's session extensions; SQL runs on the connection task, and commits are awaited through `CommitTicket` (no thread waits for fsync); `socket.rs` is pgwire's connection loop with output corked until the client has no pipelined input (one `send()` per round trip); errors keep SQLSTATE; `ReadyForQuery` uses the session's real transaction state.
   - `crates/server` (`catasqld`): flags and env vars matching the Docker contract, bootstrap superuser on first start, graceful SIGTERM. `crates/cli`: `catasql ping`.
   - `tests/integration/tests/wire.rs`: tokio-postgres (stock driver) over SCRAM.
 
@@ -99,6 +99,7 @@ The other crates are documented stubs. v0.1 steps 1–9 are done; next comes the
 - After a failed fsync the manager refuses all further commits until the process restarts.
 - pgwire reports the SCRAM failure as `user ""` (it takes the name from the SCRAM message, which libpq leaves empty).
 - Extended query ignores `max_rows` (no `PortalSuspended`); no `CancelRequest` or TLS yet.
+- Statements run on Tokio worker threads: a long scan, join or `CREATE INDEX` keeps one worker busy until it ends (fine while data fits in memory; heavy queries will need their own pool).
 - A concurrent duplicate-PK insert fails at commit with `40001` (optimistic), where PostgreSQL would block and report `23505`.
 - Authorization: `CREATEROLE` manages every non-superuser role (PostgreSQL ≤ 15 rules); no grant options, `ADMIN OPTION` or column privileges; `SET ROLE` is not undone by `ROLLBACK`; no `pg_roles`/`pg_class`, so psql's `\du`/`\dp` fail. Data directories from before step 8 cannot be read (`Role` and `TableDef` changed).
 

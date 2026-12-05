@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use catasql_core::{Error, SqlState};
 use catasql_executor::catasql_catalog::{DataType, Value};
-use catasql_executor::{Database, Output, Prepared, Session, TxnStatus};
+use catasql_executor::{Database, Output, Pending, Prepared, Session, TxnStatus};
 use catasql_storage::KvEngine;
 use futures::{Sink, stream};
 use pgwire::api::auth::StartupHandler;
@@ -30,8 +30,8 @@ use crate::encode;
 
 /// All pgwire handlers for one database. Shared by every connection.
 pub struct Handlers<E: KvEngine> {
-    startup: Arc<Startup>,
-    query: Arc<QueryHandler<E>>,
+    pub(crate) startup: Arc<Startup>,
+    pub(crate) query: Arc<QueryHandler<E>>,
 }
 
 impl<E: KvEngine> Debug for Handlers<E> {
@@ -266,22 +266,56 @@ pub(crate) struct QueryHandler<E: KvEngine> {
 }
 
 impl<E: KvEngine> QueryHandler<E> {
-    /// Runs `f` on the connection's session in a blocking thread (commits
-    /// wait for fsync) and returns its result with the session status.
-    async fn with_session<C, T, F>(&self, client: &C, f: F) -> PgWireResult<(T, TxnStatus)>
+    /// Runs `f` on the connection's session, on this task: statements read
+    /// from memory-resident storage and never block on I/O. A commit is only
+    /// handed to the sequencer; the task then awaits its fsync without the
+    /// session lock and without parking a thread. Returns the outcome with
+    /// the session status (final once `f` returns, even if the commit fails).
+    async fn run<C, F>(&self, client: &C, f: F) -> (Result<Output, Error>, TxnStatus)
     where
         C: ClientInfo + ?Sized,
-        T: Send + 'static,
-        F: FnOnce(&mut Session<E>) -> T + Send + 'static,
+        F: FnOnce(&mut Session<E>) -> Result<Pending, Error>,
     {
         let slot = session(client, &self.db);
-        tokio::task::spawn_blocking(move || {
+        let (pending, status) = {
             let mut s = slot.0.lock().expect("session lock poisoned");
-            let out = f(&mut s);
-            (out, s.status())
-        })
-        .await
-        .map_err(|e| PgWireError::ApiError(Box::new(e)))
+            let pending = f(&mut s);
+            (pending, s.status())
+        };
+        let outcome = match pending {
+            Ok(p) => p.await,
+            Err(e) => Err(e),
+        };
+        (outcome, status)
+    }
+
+    /// The simple query protocol: each statement runs and commits before
+    /// the next, which must see its effects. Returns the outputs of the
+    /// statements that completed, and the error that stopped the script.
+    async fn run_script<C>(&self, client: &C, sql: &str) -> (Vec<Output>, Option<Error>, TxnStatus)
+    where
+        C: ClientInfo + ?Sized,
+    {
+        let slot = session(client, &self.db);
+        let parsed = {
+            let mut s = slot.0.lock().expect("session lock poisoned");
+            s.parse_script(sql).map_err(|e| (e, s.status()))
+        };
+        let statements = match parsed {
+            Ok(statements) => statements,
+            Err((e, status)) => return (Vec::new(), Some(e), status),
+        };
+        let mut outputs = Vec::with_capacity(statements.len());
+        let mut status = slot.0.lock().expect("session lock poisoned").status();
+        for stmt in &statements {
+            let (outcome, now) = self.run(client, |s| s.start(stmt)).await;
+            status = now;
+            match outcome {
+                Ok(o) => outputs.push(o),
+                Err(e) => return (outputs, Some(e), status),
+            }
+        }
+        (outputs, None, status)
     }
 }
 
@@ -294,10 +328,7 @@ impl<E: KvEngine> SimpleQueryHandler for QueryHandler<E> {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let sql = query.to_owned();
-        let ((outputs, error), status) = self
-            .with_session(client, move |s| s.execute_partial(&sql))
-            .await?;
+        let (outputs, error, status) = self.run_script(client, query).await;
         let responses = outputs
             .into_iter()
             .map(|o| to_response(o, &Format::UnifiedText))
@@ -390,11 +421,10 @@ impl<E: KvEngine> ExtendedQueryHandler for QueryHandler<E> {
             .enumerate()
             .map(|(i, ty)| decode_param(portal, i, ty))
             .collect::<PgWireResult<Vec<_>>>()?;
-        let prepared = Arc::clone(&stmt.prepared);
         // max_rows (portal suspension) is not supported yet: all rows are sent.
         let (result, status) = self
-            .with_session(client, move |s| s.execute_prepared(&prepared, &params))
-            .await?;
+            .run(client, |s| s.start_prepared(&stmt.prepared, &params))
+            .await;
         match result {
             Ok(output) => to_response(output, &portal.result_column_format),
             Err(e) => {
