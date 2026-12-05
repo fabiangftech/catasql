@@ -89,7 +89,7 @@ Cada ejecución usa su propio **workspace de Terraform** (`<stack>-<run_id>`), a
 
 ### Lo que existe hoy (v0.1)
 
-Solo están implementados el stack `check` y los módulos `network` y `node`. Sirven para llevar el ciclo interno local a una máquina más grande:
+Están implementados los stacks `check` y `bench` y los módulos `network` y `node`. `check` lleva el ciclo interno local a una máquina más grande:
 
 ```bash
 make -C infra all STACK=check        # up → run → collect → down; down siempre se ejecuta
@@ -103,6 +103,16 @@ make -C infra down RUN_ID=<id>       # destruye una ejecución que quedó viva
 - **Vista previa:** `make -C infra plan` muestra qué se crearía, sin crear nada.
 - **Acceso:** SSH con una clave por ejecución que genera Terraform. El puerto 22 solo se abre a la IP pública del operador, y la clave se borra en `down`. SSM reemplaza a SSH cuando el módulo `network` tenga subnets privadas.
 - **Protecciones:** `down` siempre se ejecuta; la instancia se termina sola a los 120 minutos; todos los recursos llevan el tag `expires_at`.
+
+`bench` mide catasqld contra un PostgreSQL 16 estándar en la misma máquina, con pgbench (perfil `oltp-point`):
+
+```bash
+make -C infra all STACK=bench TTL_MINUTES=150   # unos 70 minutos; resultados en infra/runs/<id>/results
+```
+
+- **Máquinas:** el servidor es una `i4i.2xlarge` (8 vCPU, 64 GiB, NVMe local formateado ext4 en `/data`); el generador de carga, una `c7i.2xlarge`, en la misma subnet. La subnet va en la primera zona que ofrece ambos tipos. Los puertos SQL (5432 catasqld, 5433 PostgreSQL) solo se abren dentro de la VPC.
+- **Pasos:** `infra/scripts/bench-server.sh` registra el hardware y `pg_test_fsync`, compila catasqld en modo release y arranca ambos servidores. Después `infra/scripts/bench.sh` corre en el generador: carga, calentamiento, tres ventanas fijas por configuración, corridas en lazo abierto, la verificación del invariante de saldos y `infra/scripts/bench_summary.py`.
+- **Cargas:** `benchmarks/pgbench/` (esquema con claves primarias, cargador y los scripts `select`, `update` y `tpcb`). Se pueden hacer corridas más chicas en local contra dos servidores cualesquiera: `CATASQL_HOST=127.0.0.1 PGBENCH=$(which pgbench) SCALE=1 DURATION=3 RUNS=2 CLIENTS="1 4" RATE_CLIENTS=4 infra/scripts/bench.sh`.
 
 ## Protecciones contra máquinas olvidadas
 

@@ -13,8 +13,31 @@ variable "cidr" {
   default = "10.42.0.0/16"
 }
 
+variable "instance_types" {
+  description = "Instance types the subnet's zone must offer (empty: the first zone)"
+  type        = list(string)
+  default     = []
+}
+
 data "aws_availability_zones" "available" {
   state = "available"
+}
+
+data "aws_ec2_instance_type_offerings" "zone" {
+  for_each      = toset(var.instance_types)
+  location_type = "availability-zone"
+  filter {
+    name   = "instance-type"
+    values = [each.value]
+  }
+}
+
+locals {
+  # Zones that offer every requested type, in the region's zone order.
+  zones = [
+    for z in data.aws_availability_zones.available.names : z
+    if alltrue([for o in data.aws_ec2_instance_type_offerings.zone : contains(o.locations, z)])
+  ]
 }
 
 resource "aws_vpc" "this" {
@@ -31,7 +54,7 @@ resource "aws_internet_gateway" "this" {
 resource "aws_subnet" "public" {
   vpc_id                  = aws_vpc.this.id
   cidr_block              = cidrsubnet(var.cidr, 8, 1)
-  availability_zone       = data.aws_availability_zones.available.names[0]
+  availability_zone       = local.zones[0]
   map_public_ip_on_launch = true
   tags                    = { Name = "${var.name}-public" }
 }
@@ -48,6 +71,10 @@ resource "aws_route_table" "public" {
 resource "aws_route_table_association" "public" {
   subnet_id      = aws_subnet.public.id
   route_table_id = aws_route_table.public.id
+}
+
+output "cidr" {
+  value = var.cidr
 }
 
 output "vpc_id" {

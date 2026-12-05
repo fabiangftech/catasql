@@ -42,6 +42,7 @@
   - [Strategy](/en/testing/)
   - [Integration & conformance](/en/testing/integration.md)
   - [Stress & benchmarks](/en/testing/stress.md)
+  - [Benchmark baseline](/en/testing/baseline.md)
 - **Deploy**
   - [Docker images](/en/deploy/)
 - **Infrastructure**

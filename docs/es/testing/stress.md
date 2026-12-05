@@ -8,6 +8,7 @@ stress/
 ├── jepsen/      # pruebas Jepsen en Clojure + Elle (list-append, rw-register), cargas de topic/ack
 └── soak/        # cargas mixtas de 24 h (OLTP + publish/consume + reglas + workflows)
 benchmarks/
+├── pgbench/     # esquema, cargador y scripts de pgbench (perfil oltp-point)
 ├── tpcc/        # configuraciones de go-tpc (-d postgres) y BenchBase
 ├── ycsb/        # cargas A–F de go-ycsb
 ├── streaming/   # driver de OpenMessaging Benchmark para CataSQL

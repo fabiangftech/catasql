@@ -81,7 +81,12 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - `parser`: `CREATE USER` is pre-dispatched to `CREATE ROLE … LOGIN` (sqlparser parses it with Snowflake's grammar).
   - Tests: `tests/logic/{roles,privileges}.slt` (sessions switch with `SET SESSION AUTHORIZATION`; in slt a `connection` line applies to the next record only), `tests/integration/tests/roles.rs` (logins, grants and revokes over the wire, trust mode).
 
-The other crates are documented stubs. Next: step 9 (pgbench + go-tpc baseline on AWS).
+- Step 9 (benchmark baseline) is done: `docs/en/testing/baseline.md`, raw data in `benchmarks/reports/`.
+  - `infra/stacks/bench` (server `i4i.2xlarge` with local NVMe + loadgen `c7i.2xlarge`); the Makefile runs `infra/scripts/<stack>-server.sh` on the server first when a stack outputs `server_ip`. `infra/scripts/bench.sh` compares catasqld with a stock PostgreSQL 16 on the same disk using pgbench (`benchmarks/pgbench/`), then checks the balance invariant.
+  - go-tpc does not run yet (needs numeric, timestamp, char, `FOR UPDATE`, row-value `IN`, tables without a PK).
+  - Findings to work on, in order: write stalls of 300–600 ms (p99.9), throughput scaling with clients (39–44% of PostgreSQL at 64 clients), per-statement overhead, late (commit-time) write-write conflicts.
+
+The other crates are documented stubs. v0.1 steps 1–9 are done; next comes the work on the baseline findings and the v0.1 exit criteria.
 
 **Known limitations, intentional for now:**
 
