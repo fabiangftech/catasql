@@ -23,6 +23,12 @@ variable "disk_gb" {
   default = 40
 }
 
+# A cluster placement group keeps nodes in one rack: low, steady latency.
+variable "placement_group" {
+  type    = string
+  default = null
+}
+
 data "aws_ami" "ubuntu" {
   most_recent = true
   owners      = ["099720109477"] # Canonical
@@ -66,6 +72,7 @@ resource "aws_instance" "node" {
   instance_type                        = var.instance_type
   key_name                             = aws_key_pair.ssh.key_name
   subnet_id                            = var.subnet_id
+  placement_group                      = var.placement_group
   vpc_security_group_ids               = [aws_security_group.node.id]
   associate_public_ip_address          = true
   instance_initiated_shutdown_behavior = "terminate"

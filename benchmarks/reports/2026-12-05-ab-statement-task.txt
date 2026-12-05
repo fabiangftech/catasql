@@ -1,0 +1,10 @@
+# A/B: commit f036544 (base, spawn_blocking per statement) vs. working tree (default: statements on the connection task, CommitTicket, corked output)
+# run 20261205014801, 2026-12-05; same i4i.2xlarge server + c7i.2xlarge loadgen in one cluster placement group; fresh scale-10 data per config; 5 s warm-up + 20 s per cell, one sample; pgbench 16 -M prepared
+loadgen: 8 vCPU, Intel(R) Xeon(R) Platinum 8488C
+rtt_ms: 0.259 (ping avg of 50)
+
+config            select:1     select:16     select:64     update:16     update:64       tpcb:64
+base                  3584         55570         71481         10472         14197          1510
+default               4729         98515        116042         12890         19846          2504
+events-31             6239         98866        114731         12983         19262          2495
+threads-12            4152         77485        112100         12858         19313          2292

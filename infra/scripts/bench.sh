@@ -22,6 +22,8 @@ CLIENTS=${CLIENTS:-"1 16 64"}
 MAX_TRIES=${MAX_TRIES-1000}
 # Open loop: this many clients, at half the closed-loop rate with as many.
 RATE_CLIENTS=${RATE_CLIENTS:-16}
+# Systems to measure; "catasql" alone compares against an earlier baseline.
+SYSTEMS=${SYSTEMS:-"catasql postgres"}
 export PGPASSWORD=bench
 OUT=results/pgbench
 mkdir -p "$OUT"
@@ -45,6 +47,8 @@ $PGBENCH --version | tee results/pgbench-version.txt
   echo "git: ${CATASQL_GIT_SHA:-unknown}"
   echo "scale: $SCALE  duration: ${DURATION}s  warmup: ${WARMUP}s  runs: $RUNS  clients: $CLIENTS"
   echo "loadgen: $(nproc) vCPU, $(lscpu 2>/dev/null | sed -n 's/^Model name: *//p')"
+  # Latency-bound cases (few clients) depend on it: record it every run.
+  echo "rtt_ms: $(ping -q -c 50 -i 0.2 "$CATASQL_HOST" 2>/dev/null | sed -n 's|^rtt.* = [0-9.]*/\([0-9.]*\)/.*|\1|p') (ping avg of 50)"
 } | tee results/setup.txt
 
 url() { echo "postgresql://catasql@$CATASQL_HOST:$1/catasql?sslmode=disable"; }
@@ -103,6 +107,9 @@ median_tps() { # file glob; at least 2, so half of it is a valid rate
     | awk '{a[NR]=$1} END {m = NR ? int(a[int((NR+1)/2)]) : 0; print (m < 2 ? 2 : m)}'
 }
 
+# Sourced by other scenarios (profile.sh) for the setup and helpers above.
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
+
 status=0
 echo "== catasqld"
 load 5432
@@ -113,6 +120,7 @@ open_loop catasql 5432 select "$rate_select"
 open_loop catasql 5432 update "$rate_update"
 check catasql 5432 || status=1
 
+if [[ " $SYSTEMS " == *" postgres "* ]]; then
 echo "== PostgreSQL 16 (default: READ COMMITTED)"
 load 5433
 psql "$(url 5433)" -X -q -c "VACUUM ANALYZE"
@@ -124,6 +132,7 @@ export PGOPTIONS='-c default_transaction_isolation=repeatable\ read'
 closed_loop postgres-rr 5433 tpcb
 unset PGOPTIONS
 check postgres 5433 || status=1
+fi
 
 echo "== summary"
 python3 infra/scripts/bench_summary.py "$OUT" results/summary.json results/summary.md

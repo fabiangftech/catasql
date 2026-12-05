@@ -2,6 +2,7 @@
 #
 #   make -C infra all STACK=check     # up → run → collect → down (down always runs)
 #   make -C infra all STACK=bench     # catasqld + PostgreSQL vs. pgbench; results in runs/<id>/results
+#   make -C infra all STACK=bench SCENARIO=profile   # perf profiles of catasqld under pgbench
 #   make -C infra down RUN_ID=<id>    # destroy a run left behind
 #
 # Credentials come from the git-ignored root .env and are never printed.
@@ -10,6 +11,12 @@
 export
 
 STACK    ?= check
+# Script run on the (load generator) node: infra/scripts/$(SCENARIO).sh.
+SCENARIO ?= $(STACK)
+# Extra environment for that script, e.g. RUN_ENV="SYSTEMS=catasql RUNS=5".
+RUN_ENV  ?=
+# A git ref also built on the server (into target/base), for A/B runs.
+BASE_REF ?=
 RUN_ID   ?= $(shell date -u +%Y%m%d%H%M%S)
 RUN_DIR  := $(CURDIR)/runs/$(RUN_ID)
 TF       := terraform -chdir=stacks/$(STACK)
@@ -64,14 +71,20 @@ run:
 	  srv=$$(cat $(RUN_DIR)/server_ip); echo "== server setup on $$srv"; \
 	  $(call wait_ssh,$$srv,$(SRV_OPTS)); \
 	  ( $(call upload,$$srv,$(SRV_OPTS)) ) && \
-	  ssh $(SRV_OPTS) ubuntu@$$srv 'cd catasql && ./infra/scripts/$(STACK)-server.sh' 2>&1 | tee $(RUN_DIR)/server.log \
+	  if [ -n "$(BASE_REF)" ]; then \
+	    (cd .. && git archive --prefix=base/ $(BASE_REF)) | ssh $(SRV_OPTS) ubuntu@$$srv 'tar -xf - -C catasql' || exit 1; \
+	  fi && \
+	  ssh $(SRV_OPTS) ubuntu@$$srv 'cd catasql && SCENARIO=$(SCENARIO) ./infra/scripts/$(STACK)-server.sh' 2>&1 | tee $(RUN_DIR)/server.log \
 	    || exit 1; \
 	  srv_env="CATASQL_HOST=$$(cat $(RUN_DIR)/server_private_ip)"; \
 	fi; \
 	ip=$$(cat $(RUN_DIR)/ip); echo "== run on $$ip"; \
 	$(call wait_ssh,$$ip,$(SSH_OPTS)); \
 	( $(call upload,$$ip,$(SSH_OPTS)) ) && \
-	ssh $(SSH_OPTS) ubuntu@$$ip "cd catasql && $$srv_env CATASQL_GIT_SHA=$(GIT_SHA) ./infra/scripts/$(STACK).sh" 2>&1 | tee $(RUN_DIR)/run.log
+	if [ -f $(RUN_DIR)/server_ip ]; then \
+	  ssh $(SSH_OPTS) ubuntu@$$ip 'umask 077; mkdir -p .ssh; cat > .ssh/server_key' < $(RUN_DIR)/server_ssh_key; \
+	fi && \
+	ssh $(SSH_OPTS) ubuntu@$$ip "cd catasql && $$srv_env $(RUN_ENV) CATASQL_GIT_SHA=$(GIT_SHA) ./infra/scripts/$(SCENARIO).sh" 2>&1 | tee $(RUN_DIR)/run.log
 
 # Copies each node's ~/catasql/results (if any) into the run folder.
 collect:

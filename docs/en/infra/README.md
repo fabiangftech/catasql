@@ -108,11 +108,17 @@ make -C infra down RUN_ID=<id>       # destroy a run that was left behind
 
 ```bash
 make -C infra all STACK=bench TTL_MINUTES=150   # about 70 minutes; results in infra/runs/<id>/results
+make -C infra all STACK=bench SCENARIO=profile  # perf profiles of catasqld, about 25 minutes
+make -C infra all STACK=bench SCENARIO=tune BASE_REF=HEAD   # A/B: working tree vs. HEAD, same machines
+make -C infra all STACK=bench RUN_ENV="SYSTEMS=catasql"     # catasqld only (compare with an earlier baseline)
 ```
 
-- **Machines:** the server is an `i4i.2xlarge` (8 vCPU, 64 GiB, local NVMe formatted ext4 at `/data`); the load generator a `c7i.2xlarge`, in the same subnet. The subnet goes in the first zone that offers both types. SQL ports (5432 catasqld, 5433 PostgreSQL) are open inside the VPC only.
+- **Machines:** the server is an `i4i.2xlarge` (8 vCPU, 64 GiB, local NVMe formatted ext4 at `/data`); the load generator a `c7i.2xlarge`, in the same subnet and one cluster placement group (same rack). The subnet goes in the first zone that offers both types. SQL ports (5432 catasqld, 5433 PostgreSQL), SSH and ICMP are open inside the VPC only.
+- **Network latency matters:** cases with few clients are bound by the round trip, not by the server. Without the placement group, the same build measured 26,877 and 41,960 TPS (select, 16 clients) on two runs. Each run records the ping time in `results/setup.txt` (`rtt_ms`); compare runs only with similar values, or better, within one run (A/B below).
 - **Steps:** `infra/scripts/bench-server.sh` records the hardware and `pg_test_fsync`, builds catasqld in release mode and starts both servers. Then `infra/scripts/bench.sh` runs on the load generator: load, warm up, three fixed windows per configuration, open-loop runs, the balance invariant check, and `infra/scripts/bench_summary.py`.
 - **Workloads:** `benchmarks/pgbench/` (schema with primary keys, loader, and the `select`, `update` and `tpcb` scripts). Smaller runs work locally against any two servers: `CATASQL_HOST=127.0.0.1 PGBENCH=$(which pgbench) SCALE=1 DURATION=3 RUNS=2 CLIENTS="1 4" RATE_CLIENTS=4 infra/scripts/bench.sh`.
+- **Profiles:** `SCENARIO` picks the script run on the load generator (`infra/scripts/<scenario>.sh`, default: the stack name). With `SCENARIO=profile`, the server builds catasqld with frame pointers and installs `perf`. `infra/scripts/profile.sh` runs each pgbench case and, after a warm-up, has the server run `infra/scripts/profile-record.sh` over SSH (port 22 is open inside the VPC; the run's key is copied to the load generator). Per case, `results/profile/` gets functions by self and inclusive time, folded stacks and a flame graph, CPU per thread, and for write cases where the commit sequencer thread sleeps and for how long (`infra/scripts/offcpu_gaps.py`).
+- **A/B and tuning:** with `BASE_REF=<git ref>` the Makefile uploads that commit too (`git archive`) and the server builds it into `target/base`. `SCENARIO=tune` (`infra/scripts/tune.sh`) restarts catasqld for each line of `CONFIGS`, on fresh data each time (old row versions are never collected yet, and they slow down later reads), and prints one TPS table. A line is a label plus arguments for `infra/scripts/catasqld-start.sh`: `--base` for the `BASE_REF` build, then environment such as the hidden tuning knobs `CATASQL_IO_THREADS` and `CATASQL_EVENT_INTERVAL`.
 
 ## Guard rails against forgotten machines
 

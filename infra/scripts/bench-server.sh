@@ -17,6 +17,15 @@ echo "== system packages"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config postgresql-16 >/dev/null
 sudo systemctl stop postgresql
+PROFILE=; [ "${SCENARIO:-bench}" = profile ] && PROFILE=1
+if [ -n "$PROFILE" ]; then
+  echo "== perf"
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" >/dev/null \
+    || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq linux-tools-common linux-tools-aws >/dev/null
+  sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+  [ -d "$HOME/FlameGraph" ] || git clone -q --depth 1 https://github.com/brendangregg/FlameGraph "$HOME/FlameGraph"
+  perf --version
+fi
 
 echo "== local NVMe at /data"
 disk=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/{print $1; exit}')
@@ -49,16 +58,17 @@ fi
 source "$HOME/.cargo/env"
 rustup toolchain install >/dev/null
 start=$SECONDS
-cargo build --release --quiet -p catasql-server
+# Profiling builds keep frame pointers, so perf can walk the stacks.
+${PROFILE:+env RUSTFLAGS=-Cforce-frame-pointers=yes} cargo build --release --quiet -p catasql-server
 echo "-- built in $((SECONDS - start))s"
+if [ -d base ]; then # BASE_REF: the other side of an A/B comparison
+  (cd base && CARGO_TARGET_DIR="$PWD/../target/base" cargo build --release --quiet -p catasql-server)
+  echo "-- built base too"
+fi
 rustc --version | tee results/server/rustc.txt
 
 echo "== catasqld on :5432"
-sudo systemctl stop catasqld 2>/dev/null || true
-rm -rf /data/catasql
-sudo systemd-run --unit=catasqld --uid=ubuntu --property=LimitNOFILE=65536 \
-  --setenv=CATASQL_PASSWORD=$PASSWORD \
-  "$PWD/target/release/catasqld" --data-dir /data/catasql --listen 0.0.0.0:5432
+CATASQL_PASSWORD=$PASSWORD infra/scripts/catasqld-start.sh --fresh
 
 echo "== PostgreSQL 16 on :5433 (data on /data/pg)"
 sudo pg_dropcluster --stop 16 main 2>/dev/null || true

@@ -45,24 +45,33 @@ module "network" {
   instance_types = [var.server_type, var.loadgen_type]
 }
 
+# Server and load generator in one rack, so network latency is low and the
+# same from run to run (latency-bound cases depend on it).
+resource "aws_placement_group" "bench" {
+  name     = "catasql-bench-${var.run_id}"
+  strategy = "cluster"
+}
+
 module "server" {
-  source        = "../../modules/node"
-  name          = "catasql-bench-server-${var.run_id}"
-  instance_type = var.server_type
-  allowed_cidr  = var.allowed_cidr
-  ttl_minutes   = var.ttl_minutes
-  vpc_id        = module.network.vpc_id
-  subnet_id     = module.network.subnet_id
+  source          = "../../modules/node"
+  placement_group = aws_placement_group.bench.name
+  name            = "catasql-bench-server-${var.run_id}"
+  instance_type   = var.server_type
+  allowed_cidr    = var.allowed_cidr
+  ttl_minutes     = var.ttl_minutes
+  vpc_id          = module.network.vpc_id
+  subnet_id       = module.network.subnet_id
 }
 
 module "loadgen" {
-  source        = "../../modules/node"
-  name          = "catasql-bench-loadgen-${var.run_id}"
-  instance_type = var.loadgen_type
-  allowed_cidr  = var.allowed_cidr
-  ttl_minutes   = var.ttl_minutes
-  vpc_id        = module.network.vpc_id
-  subnet_id     = module.network.subnet_id
+  source          = "../../modules/node"
+  placement_group = aws_placement_group.bench.name
+  name            = "catasql-bench-loadgen-${var.run_id}"
+  instance_type   = var.loadgen_type
+  allowed_cidr    = var.allowed_cidr
+  ttl_minutes     = var.ttl_minutes
+  vpc_id          = module.network.vpc_id
+  subnet_id       = module.network.subnet_id
 }
 
 # catasqld (5432) and PostgreSQL (5433), reachable from inside the VPC only.
@@ -72,6 +81,24 @@ resource "aws_vpc_security_group_ingress_rule" "sql" {
   from_port         = 5432
   to_port           = 5433
   ip_protocol       = "tcp"
+}
+
+# SSH from the load generator, so scenarios can drive the server (perf).
+resource "aws_vpc_security_group_ingress_rule" "ssh" {
+  security_group_id = module.server.security_group_id
+  cidr_ipv4         = module.network.cidr
+  from_port         = 22
+  to_port           = 22
+  ip_protocol       = "tcp"
+}
+
+# ICMP from the load generator, which records the round-trip time (ping).
+resource "aws_vpc_security_group_ingress_rule" "icmp" {
+  security_group_id = module.server.security_group_id
+  cidr_ipv4         = module.network.cidr
+  from_port         = -1
+  to_port           = -1
+  ip_protocol       = "icmp"
 }
 
 # Both nodes get the same key: modules generate one each, so write both.
