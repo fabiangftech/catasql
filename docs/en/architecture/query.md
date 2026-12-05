@@ -49,6 +49,14 @@ Every node materializes its rows. This is simple and enough for v0.1. Streaming 
 
 All reads go through the transaction, so a SERIALIZABLE transaction records them automatically ([Transactions](/en/architecture/transactions.md)).
 
+### Prepared statements and the plan cache
+
+A prepared statement is bound once into a *generic plan*: each `$n` stays a parameter expression, evaluated with the values of each execution, and a primary-key or index lookup on `col = $n` takes its key from the parameter at run time (a NULL key matches nothing). Bind and Execute then only fill in the values, as PostgreSQL does from its sixth execution on.
+
+The cache is keyed by the **catalog version**: the commit timestamp of the last transaction that wrote the catalog keyspace (tables, indexes, roles, privileges). Any DDL, `GRANT` or role change invalidates every cached plan. A transaction that changed the catalog itself, or whose snapshot is older than the latest catalog change, bypasses the cache. The session caches `current_user`'s privileges under the same version; the privilege check itself still runs on every execution.
+
+Statements that need a parameter's value while planning (`LIMIT $1`) and `EXPLAIN` (which shows the values) are planned on every execution.
+
 ## EXPLAIN
 
 `EXPLAIN` prints the tree in PostgreSQL's text layout, without costs (there is no cost model yet). `EXPLAIN ANALYZE` runs the query and adds `(actual rows=N loops=1)` to each node and `Rows Removed by Filter` where a filter is shown on its node. Options in parentheses (`ANALYZE`, `COSTS`, `VERBOSE`, `BUFFERS`, `TIMING`, `SUMMARY`, `SETTINGS`) are accepted; only `ANALYZE` changes the output.

@@ -7,10 +7,14 @@
 //!   stands in for the parameter so planning can go on.
 //! - **bind** (Execute): `$n` is replaced by the client's value, converted to
 //!   the context type.
+//! - **generic** (cached plans): `$n` becomes [`Expr::Param`], evaluated at
+//!   execution. A context that needs the value while planning (`LIMIT $1`)
+//!   makes the plan non-generic.
 
 use catasql_catalog::{DataType, Value};
 use catasql_core::{Error, Result, SqlState};
 
+use crate::Expr;
 use crate::literal::cast_value;
 
 #[derive(Debug)]
@@ -18,6 +22,9 @@ pub(crate) struct Params<'a> {
     types: Vec<Option<DataType>>,
     values: Option<&'a [Value]>,
     max_index: usize,
+    generic: bool,
+    /// Generic mode only: a value was needed while planning.
+    pub(crate) needs_values: bool,
 }
 
 impl<'a> Params<'a> {
@@ -26,6 +33,15 @@ impl<'a> Params<'a> {
             types: declared.to_vec(),
             values: None,
             max_index: 0,
+            generic: false,
+            needs_values: false,
+        }
+    }
+
+    pub(crate) fn generic(declared: &[Option<DataType>]) -> Self {
+        Self {
+            generic: true,
+            ..Self::infer(declared)
         }
     }
 
@@ -34,6 +50,8 @@ impl<'a> Params<'a> {
             types: types.to_vec(),
             values: Some(values),
             max_index: 0,
+            generic: false,
+            needs_values: false,
         }
     }
 
@@ -65,26 +83,39 @@ impl<'a> Params<'a> {
         if slot.is_none() {
             *slot = Some(target);
         }
+        if self.generic {
+            self.needs_values = true;
+        }
         match self.values {
             None => Ok(dummy(target)),
             Some(values) => {
-                let v = values.get(n - 1).ok_or_else(|| {
-                    Error::new(
-                        SqlState::new(b"08P01"),
-                        format!("missing value for parameter ${n}"),
-                    )
-                })?;
+                let v = values.get(n - 1).ok_or_else(|| missing(n))?;
                 cast_value(v, target, column)
             }
         }
     }
 
-    /// The value and type of `$n` where the context gives no type
-    /// (`SELECT $1`): it must have been declared by the client.
-    pub(crate) fn resolve_untyped(&mut self, n: usize) -> Result<(Value, DataType)> {
+    /// `$n` in a context that expects `target`, as an expression: a
+    /// [`Expr::Param`] in generic mode, else the (converted) value.
+    pub(crate) fn expr(&mut self, n: usize, target: DataType, column: &str) -> Result<Expr> {
+        if self.generic {
+            let slot = self.slot(n);
+            if slot.is_none() {
+                *slot = Some(target);
+            }
+            return Ok(Expr::Param {
+                n,
+                ty: target,
+                column: column.to_owned(),
+            });
+        }
+        Ok(Expr::Const(self.resolve(n, target, column)?, target))
+    }
+
+    /// [`expr`](Self::expr) where the context gives no type.
+    pub(crate) fn untyped_expr(&mut self, n: usize) -> Result<Expr> {
         let ty = self.slot(n).ok_or_else(|| undetermined(n))?;
-        let v = self.resolve(n, ty, "?column?")?;
-        Ok((v, ty))
+        self.expr(n, ty, "?column?")
     }
 
     /// Whether any `$n` was referenced.
@@ -106,6 +137,13 @@ impl<'a> Params<'a> {
             })
             .collect()
     }
+}
+
+pub(crate) fn missing(n: usize) -> Error {
+    Error::new(
+        SqlState::new(b"08P01"),
+        format!("missing value for parameter ${n}"),
+    )
 }
 
 fn undetermined(n: usize) -> Error {

@@ -18,5 +18,5 @@ mod memory;
 pub use engine::{
     Durability, KeyRange, Keyspace, KvEngine, KvIter, KvSnapshot, WriteBatch, WriteOp,
 };
-pub use fjall::{FjallEngine, FjallSnapshot};
+pub use fjall::{FjallEngine, FjallOptions, FjallSnapshot};
 pub use memory::MemoryEngine;

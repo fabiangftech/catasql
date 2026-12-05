@@ -43,6 +43,8 @@ pub struct Transaction<E: KvEngine> {
     shared: Arc<Shared<E>>,
     snap: E::Snapshot,
     read_ts: Timestamp,
+    /// The catalog version seen by this snapshot (see [`Self::catalog_version`]).
+    catalog_ts: Timestamp,
     writes: WriteSet,
     isolation: Isolation,
     /// Declared reads, plus every read when serializable. A mutex because
@@ -64,11 +66,13 @@ impl<E: KvEngine> Transaction<E> {
         // Read the watermark *before* taking the engine snapshot: everything
         // committed at or below `read_ts` is then guaranteed to be in `snap`.
         let read_ts = shared.visible_ts();
+        let catalog_ts = shared.catalog_ts();
         let snap = shared.engine.snapshot();
         Self {
             shared,
             snap,
             read_ts,
+            catalog_ts,
             writes: WriteSet::new(),
             isolation: Isolation::Snapshot,
             reads: Mutex::new(BTreeSet::new()),
@@ -99,9 +103,29 @@ impl<E: KvEngine> Transaction<E> {
         self.read_ts
     }
 
+    /// The version of the catalog this transaction sees: the commit
+    /// timestamp of the last transaction that wrote the `Meta` keyspace.
+    /// Anything derived from catalog rows (bound plans, table definitions,
+    /// privileges) can be cached under it.
+    ///
+    /// `None` when caches must not be used: this transaction wrote `Meta`
+    /// itself, or the catalog changed after its snapshot (an older snapshot
+    /// must see the older catalog).
+    pub fn catalog_version(&self) -> Option<Timestamp> {
+        // `Meta` sorts last, so a write there is the write set's last key.
+        let dirty = self
+            .writes
+            .keys()
+            .next_back()
+            .is_some_and(|(ks, _)| *ks == Keyspace::Meta);
+        (!dirty && self.catalog_ts <= self.read_ts).then_some(self.catalog_ts)
+    }
+
     /// Current value of `key`: own writes first, then the snapshot at `read_ts`.
     pub fn get(&self, ks: Keyspace, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(buffered) = self.writes.get(&(ks, key.to_vec())) {
+        if !self.writes.is_empty()
+            && let Some(buffered) = self.writes.get(&(ks, key.to_vec()))
+        {
             return Ok(buffered.clone());
         }
         self.track(ReadCheck::Key(ks, key.to_vec()));

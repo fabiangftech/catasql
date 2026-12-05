@@ -18,6 +18,8 @@ catasql-protocol.workspace = true
 catasql-security.workspace = true
 catasql-storage.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
+# A faster allocator than the system one under many threads (v0.1 baseline profile: ~12% of CPU in malloc).
+mimalloc = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "macros"] }
 
 [lints]

@@ -7,10 +7,13 @@
 //! [`catasql_catalog::depend_on_table`], so it fails with `40001` if a
 //! concurrent DDL changes the table before it commits.
 
+use std::sync::{Arc, Mutex};
+
 use catasql_catalog::{DataType, IndexDef, TableDef, Value};
-use catasql_core::{Error, Result, SqlState};
+use catasql_core::{Error, Result, SqlState, Timestamp};
 use catasql_parser::ast::Statement;
 use catasql_planner::{Access, BoundCheck, CatalogReader, EvalContext, Plan, Scan, SelectPlan};
+use catasql_security::Principal;
 use catasql_storage::{Keyspace, KvEngine};
 use catasql_transaction::Transaction;
 
@@ -29,12 +32,33 @@ impl<E: KvEngine> CatalogReader for TxnCatalog<'_, E> {
     }
 }
 
+/// A prepared statement's generic plan and the catalog version it was
+/// bound against (see [`Transaction::catalog_version`]). Like PostgreSQL's
+/// plan cache, but invalidated by any catalog change.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlanCache(Arc<Mutex<Option<Cached<Plan>>>>);
+
+/// A value derived from the catalog, with the catalog version it reflects.
+type Cached<T> = (Timestamp, Arc<T>);
+
+/// A session's `current_user` privileges, valid while the catalog version
+/// and the role name are unchanged.
+#[derive(Debug, Default)]
+pub(crate) struct PrincipalCache(Mutex<Option<Cached<Principal>>>);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Per-statement inputs from the session.
 pub(crate) struct Context<'a> {
     pub(crate) identity: &'a crate::auth::Identity,
+    pub(crate) principal: &'a PrincipalCache,
     pub(crate) database: &'a str,
     pub(crate) types: &'a [Option<DataType>],
     pub(crate) params: &'a [Value],
+    /// Set for prepared statements: reuse the generic plan.
+    pub(crate) plan_cache: Option<&'a PlanCache>,
     /// `READ ONLY` transaction: only queries may run.
     pub(crate) read_only: bool,
 }
@@ -49,6 +73,62 @@ impl EvalContext for Context<'_> {
     fn database(&self) -> &str {
         self.database
     }
+    fn param(&self, n: usize) -> Option<&Value> {
+        self.params.get(n.checked_sub(1)?)
+    }
+}
+
+/// The plan for `stmt`: a prepared statement reuses its generic plan while
+/// the catalog version is unchanged; everything else is bound afresh.
+fn plan_for<E: KvEngine>(
+    txn: &Transaction<E>,
+    stmt: &Statement,
+    ctx: &Context<'_>,
+) -> Result<Arc<Plan>> {
+    let catalog = TxnCatalog(txn);
+    // EXPLAIN shows the values, as PostgreSQL's custom plans do.
+    let cache = ctx
+        .plan_cache
+        .filter(|_| !matches!(stmt, Statement::Explain { .. }));
+    let Some(cache) = cache else {
+        return catasql_planner::plan_with_params(stmt, &catalog, ctx.types, ctx.params)
+            .map(Arc::new);
+    };
+    let version = txn.catalog_version();
+    if let (Some(v), Some((cached, plan))) = (version, lock(&cache.0).as_ref())
+        && *cached == v
+    {
+        return Ok(Arc::clone(plan));
+    }
+    match catasql_planner::plan_generic(stmt, &catalog, ctx.types)? {
+        Some(plan) => {
+            let plan = Arc::new(plan);
+            if let Some(v) = version {
+                *lock(&cache.0) = Some((v, Arc::clone(&plan)));
+            }
+            Ok(plan)
+        }
+        None => {
+            catasql_planner::plan_with_params(stmt, &catalog, ctx.types, ctx.params).map(Arc::new)
+        }
+    }
+}
+
+/// `current_user`'s privileges, from the session cache when still valid.
+fn principal_for<E: KvEngine>(txn: &Transaction<E>, ctx: &Context<'_>) -> Result<Arc<Principal>> {
+    let version = txn.catalog_version();
+    let name = &ctx.identity.current_user;
+    if let (Some(v), Some((cached, p))) = (version, lock(&ctx.principal.0).as_ref())
+        && *cached == v
+        && p.name == *name
+    {
+        return Ok(Arc::clone(p));
+    }
+    let p = Arc::new(ctx.identity.principal(txn)?);
+    if let Some(v) = version {
+        *lock(&ctx.principal.0) = Some((v, Arc::clone(&p)));
+    }
+    Ok(p)
 }
 
 fn count_tag(verb: &str, n: u64) -> Output {
@@ -80,9 +160,9 @@ pub(crate) fn run<E: KvEngine>(
         }
         return crate::auth::execute(txn, stmt, ctx.identity);
     }
-    let plan = catasql_planner::plan_with_params(stmt, &TxnCatalog(txn), ctx.types, ctx.params)?;
+    let plan = plan_for(txn, stmt, ctx)?;
     if ctx.read_only {
-        let what = match &plan {
+        let what = match &*plan {
             Plan::Select(_) | Plan::Explain { .. } => None,
             Plan::CreateTable { .. } => Some("CREATE TABLE"),
             Plan::CreateIndex { .. } => Some("CREATE INDEX"),
@@ -96,15 +176,15 @@ pub(crate) fn run<E: KvEngine>(
             return Err(read_only(what));
         }
     }
-    let principal = ctx.identity.principal(txn)?;
+    let principal = principal_for(txn, ctx)?;
     crate::auth::check_plan(txn, &principal, &plan)?;
-    match plan {
+    match &*plan {
         Plan::CreateTable {
             spec,
             if_not_exists,
         } => {
-            if !(if_not_exists && TxnCatalog(txn).relation_exists(&spec.name)?) {
-                catasql_catalog::create_table(txn, spec, &principal.name)?;
+            if !(*if_not_exists && TxnCatalog(txn).relation_exists(&spec.name)?) {
+                catasql_catalog::create_table(txn, spec.clone(), &principal.name)?;
             }
             Ok(Output::command("CREATE TABLE"))
         }
@@ -115,20 +195,20 @@ pub(crate) fn run<E: KvEngine>(
             unique,
             if_not_exists,
         } => {
-            if !(if_not_exists && TxnCatalog(txn).relation_exists(&name)?) {
-                create_index(txn, &table, &name, columns, unique)?;
+            if !(*if_not_exists && TxnCatalog(txn).relation_exists(name)?) {
+                create_index(txn, table, name, columns.clone(), *unique)?;
             }
             Ok(Output::command("CREATE INDEX"))
         }
         Plan::DropTable { names, if_exists } => {
             for name in names {
-                drop_table(txn, &name, if_exists)?;
+                drop_table(txn, name, *if_exists)?;
             }
             Ok(Output::command("DROP TABLE"))
         }
         Plan::DropIndex { names, if_exists } => {
             for name in names {
-                drop_index(txn, &name, if_exists)?;
+                drop_index(txn, name, *if_exists)?;
             }
             Ok(Output::command("DROP INDEX"))
         }
@@ -144,8 +224,8 @@ pub(crate) fn run<E: KvEngine>(
                     .iter()
                     .map(|e| e.eval(&[], ctx))
                     .collect::<Result<Vec<_>>>()?;
-                validate(&table, &row, &checks, ctx)?;
-                insert_row(txn, &table, &row)?;
+                validate(table, &row, checks, ctx)?;
+                insert_row(txn, table, &row)?;
             }
             Ok(count_tag("INSERT", count))
         }
@@ -156,31 +236,31 @@ pub(crate) fn run<E: KvEngine>(
         } => {
             catasql_catalog::depend_on_table(txn, &scan.table.name);
             // Collect first: rows written by this statement are not revisited.
-            let matched = fetch(txn, &scan, ctx)?;
+            let matched = fetch(txn, scan, ctx)?;
             let count = matched.len() as u64;
             let table = &scan.table;
             for (key, old) in matched {
                 let mut new = old.clone();
-                for (pos, e) in &assignments {
+                for (pos, e) in assignments {
                     new[*pos] = e.eval(&old, ctx)?;
                 }
-                validate(table, &new, &checks, ctx)?;
+                validate(table, &new, checks, ctx)?;
                 update_row(txn, table, &key, &old, &new)?;
             }
             Ok(count_tag("UPDATE", count))
         }
         Plan::Delete { scan } => {
             catasql_catalog::depend_on_table(txn, &scan.table.name);
-            let matched = fetch(txn, &scan, ctx)?;
+            let matched = fetch(txn, scan, ctx)?;
             let count = matched.len() as u64;
             for (key, row) in matched {
                 delete_row(txn, &scan.table, &key, &row)?;
             }
             Ok(count_tag("DELETE", count))
         }
-        Plan::Select(plan) => select(txn, &plan, ctx),
+        Plan::Select(plan) => select(txn, plan, ctx),
         Plan::Explain { plan, analyze } => {
-            let counts = match (&*plan, analyze) {
+            let counts = match (&**plan, *analyze) {
                 (Plan::Select(s), true) => {
                     let mut runner = crate::query::Runner {
                         txn,
@@ -192,7 +272,7 @@ pub(crate) fn run<E: KvEngine>(
                 }
                 _ => None,
             };
-            let rows = catasql_planner::explain(&plan, counts.as_deref())
+            let rows = catasql_planner::explain(plan, counts.as_deref())
                 .into_iter()
                 .map(|line| vec![Value::Text(line)])
                 .collect();
@@ -215,15 +295,21 @@ pub(crate) fn fetch<E: KvEngine>(
     let table = &scan.table;
     let candidates: Vec<(Vec<u8>, Vec<u8>)> = match &scan.access {
         Access::Empty => Vec::new(),
-        Access::Get(pk) => {
-            let key = table.row_key(pk)?;
-            txn.get(Keyspace::Rows, &key)?
-                .map(|raw| (key, raw))
-                .into_iter()
-                .collect()
-        }
+        Access::Get(pk) => match catasql_planner::key_values(pk, ctx)? {
+            None => Vec::new(),
+            Some(pk) => {
+                let key = table.row_key(&pk)?;
+                txn.get(Keyspace::Rows, &key)?
+                    .map(|raw| (key, raw))
+                    .into_iter()
+                    .collect()
+            }
+        },
         Access::Index { index, values } => {
-            let entries = txn.scan_prefix(Keyspace::Index, &index.lookup_prefix(values)?)?;
+            let Some(values) = catasql_planner::key_values(values, ctx)? else {
+                return Ok(Vec::new());
+            };
+            let entries = txn.scan_prefix(Keyspace::Index, &index.lookup_prefix(&values)?)?;
             let mut rows = Vec::with_capacity(entries.len());
             for (_, row_key) in entries {
                 let raw = txn.get(Keyspace::Rows, &row_key)?.ok_or_else(|| {

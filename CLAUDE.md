@@ -86,6 +86,11 @@ v0.1 is in progress. Steps 1–3 of the build order (`docs/en/lifecycle/README.m
   - go-tpc does not run yet (needs numeric, timestamp, char, `FOR UPDATE`, row-value `IN`, tables without a PK).
   - Findings to work on, in order: write stalls of 300–600 ms (p99.9), throughput scaling with clients (39–44% of PostgreSQL at 64 clients), per-statement overhead, late (commit-time) write-write conflicts.
 
+- Performance work after step 9 (A/B runs with `make -C infra all STACK=bench SCENARIO=tune BASE_REF=<ref>`):
+  - `transaction`: `Transaction::catalog_version()`, the commit timestamp of the last `Meta` write (`None` if this transaction wrote `Meta` or the catalog changed after its snapshot). Everything cached from the catalog is keyed by it.
+  - `planner::plan_generic`: `$n` stays `Expr::Param`; `Access::Get`/`Index` hold key expressions, resolved per execution by `planner::key_values`. `executor`: `Prepared` caches its generic plan and the session caches its `Principal`, both per catalog version (`exec::plan_for`, `principal_for`); `EXPLAIN` and `LIMIT $n` are planned every time.
+  - `storage`: `FjallOptions` (block cache `CATASQL_CACHE_MB`, hidden `CATASQL_STORAGE_THREADS`/`CATASQL_JOURNAL_MB`); snapshot reads go to the trees at the snapshot's seqno (no per-iterator registration); commits use `fdatasync`. `catasqld` uses mimalloc.
+
 The other crates are documented stubs. v0.1 steps 1–9 are done; next comes the work on the baseline findings and the v0.1 exit criteria.
 
 **Known limitations, intentional for now:**

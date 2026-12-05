@@ -52,6 +52,7 @@ Any stock PostgreSQL driver connects the same way ([Drivers](/en/drivers/)).
 | `CATASQL_DB` | `catasql` | Name of the default database |
 | `CATASQL_LISTEN` | `0.0.0.0:5432` | Listen address |
 | `CATASQL_DATA_DIR` | `/var/lib/catasql` | Data directory |
+| `CATASQL_CACHE_MB` | `256` | Storage block cache in MiB, like PostgreSQL's `shared_buffers`; about 25% of memory is a good start |
 | `CATASQL_LOG` | `info` | Log filter (`tracing` syntax) |
 | `CATASQL_TLS_CERT_FILE` / `CATASQL_TLS_KEY_FILE` | — | Enable TLS |
 

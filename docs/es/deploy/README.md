@@ -52,6 +52,7 @@ Cualquier driver estándar de PostgreSQL se conecta igual ([Drivers](/es/drivers
 | `CATASQL_DB` | `catasql` | Nombre de la base de datos por defecto |
 | `CATASQL_LISTEN` | `0.0.0.0:5432` | Dirección de escucha |
 | `CATASQL_DATA_DIR` | `/var/lib/catasql` | Directorio de datos |
+| `CATASQL_CACHE_MB` | `256` | Caché de bloques del almacenamiento en MiB, como `shared_buffers` de PostgreSQL; un 25% de la memoria es un buen punto de partida |
 | `CATASQL_LOG` | `info` | Filtro de logs (sintaxis de `tracing`) |
 | `CATASQL_TLS_CERT_FILE` / `CATASQL_TLS_KEY_FILE` | — | Activan TLS |
 

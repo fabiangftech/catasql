@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 catasql-core.workspace = true
 fjall = "3"
+# fjall re-exports its trees but not the iterator guard trait.
+lsm-tree = "3.1.10"
 
 [dev-dependencies]
 proptest.workspace = true

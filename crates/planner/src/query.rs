@@ -906,6 +906,11 @@ fn constant_count(
         params,
     }
     .bind(e, Some(DataType::Int8))?;
+    if bound.has_params() {
+        // Generic planning: the count is needed now.
+        params.needs_values = true;
+        return Ok(None);
+    }
     if !bound.data_type().is_integer() {
         return Err(Error::new(
             SqlState::DATATYPE_MISMATCH,

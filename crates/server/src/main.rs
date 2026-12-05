@@ -12,7 +12,10 @@ use catasql_core::Env;
 use catasql_executor::Database;
 use catasql_protocol::{AuthMode, ServerConfig};
 use catasql_security::{Role, ScramVerifier};
-use catasql_storage::FjallEngine;
+use catasql_storage::{FjallEngine, FjallOptions};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use clap::{Parser, ValueEnum};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -52,6 +55,15 @@ struct Args {
     /// checks for ready sockets (default 61).
     #[arg(long, env = "CATASQL_EVENT_INTERVAL", hide = true)]
     event_interval: Option<u32>,
+    /// Storage block cache in MiB, like PostgreSQL's `shared_buffers`.
+    #[arg(long, env = "CATASQL_CACHE_MB", default_value_t = 256)]
+    cache_mb: u64,
+    /// Tuning: storage flush and compaction threads (default: min(CPUs, 4)).
+    #[arg(long, env = "CATASQL_STORAGE_THREADS", hide = true)]
+    storage_threads: Option<usize>,
+    /// Tuning: journal size in MiB that forces memtable flushes (default 512).
+    #[arg(long, env = "CATASQL_JOURNAL_MB", hide = true, default_value_t = 512)]
+    journal_mb: u64,
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -121,7 +133,12 @@ fn main() {
     let args = Args::parse();
     std::fs::create_dir_all(&args.data_dir)
         .unwrap_or_else(|e| fail(format!("cannot create {}: {e}", args.data_dir.display())));
-    let engine = FjallEngine::open(&args.data_dir).unwrap_or_else(|e| fail(e));
+    let options = FjallOptions {
+        cache_bytes: args.cache_mb << 20,
+        worker_threads: args.storage_threads,
+        max_journal_bytes: args.journal_mb << 20,
+    };
+    let engine = FjallEngine::open_with(&args.data_dir, options).unwrap_or_else(|e| fail(e));
     let db = Database::open(Arc::new(engine), Env::real()).unwrap_or_else(|e| fail(e));
     bootstrap(&db, &args);
 

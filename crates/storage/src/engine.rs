@@ -27,6 +27,11 @@ pub enum Keyspace {
 }
 
 impl Keyspace {
+    /// Position in [`Keyspace::ALL`].
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
     pub const ALL: [Keyspace; 9] = [
         Keyspace::Rows,
         Keyspace::Index,

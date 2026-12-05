@@ -26,7 +26,7 @@ use catasql_catalog::{DataType, IndexDef, TableDef, TableSpec, Value};
 use catasql_core::Result;
 use catasql_parser::ast::Statement;
 
-pub use bind::{ident, object_name};
+pub use bind::{ident, key_values, object_name};
 pub use explain::explain;
 pub use expr::{ArithOp, CmpOp, EvalContext, Expr, NoSession, SessionFn, compare};
 pub use node::{AggFunc, Aggregate, JoinKind, Node, SortKey};
@@ -101,10 +101,11 @@ pub struct Scan {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Access {
-    /// Point lookup by primary key values, in key order.
-    Get(Vec<Value>),
+    /// Point lookup by primary key values, in key order. Each value is an
+    /// [`Expr::Const`] or an [`Expr::Param`]; see [`key_values`].
+    Get(Vec<Expr>),
     /// Entries of `index` whose leading columns equal `values`.
-    Index { index: IndexDef, values: Vec<Value> },
+    Index { index: IndexDef, values: Vec<Expr> },
     /// Full table scan in primary key order.
     Scan,
     /// The predicate can never be true (for example `col = NULL`).
@@ -147,6 +148,23 @@ pub fn plan_with_params(
     values: &[Value],
 ) -> Result<Plan> {
     bind::statement(stmt, catalog, &mut params::Params::bind(types, values))
+}
+
+/// Binds a statement into a generic plan for a prepared statement: each `$n`
+/// stays an [`Expr::Param`], evaluated with the values of each execution
+/// (see [`EvalContext::param`]). `None` if the statement needs parameter
+/// values while planning (`LIMIT $1`); plan it with [`plan_with_params`].
+///
+/// The plan embeds catalog definitions: it is valid only while the catalog
+/// it was bound against is unchanged.
+pub fn plan_generic(
+    stmt: &Statement,
+    catalog: &dyn CatalogReader,
+    types: &[Option<DataType>],
+) -> Result<Option<Plan>> {
+    let mut params = params::Params::generic(types);
+    let plan = bind::statement(stmt, catalog, &mut params)?;
+    Ok((!params.needs_values).then_some(plan))
 }
 
 /// Infers parameter types and result columns (Parse/Describe). `declared`

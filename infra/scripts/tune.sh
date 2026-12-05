@@ -8,13 +8,13 @@ set -euo pipefail
 TUNE_DURATION=${DURATION:-20} TUNE_WARMUP=${WARMUP:-5}
 source infra/scripts/bench.sh # setup, load() and bench()
 DURATION=$TUNE_DURATION WARMUP=$TUNE_WARMUP
-CASES=${CASES:-"select:1 select:16 select:64 update:16 update:64 tpcb:64"}
+CASES=${CASES:-"ping:1 select:1 select:16 select:64 update:16 update:64 tpcb:64"}
 # One configuration per line: a label, then arguments for catasqld-start.sh
 # (--base for the BASE_REF build, then environment for catasqld).
 CONFIGS=${CONFIGS:-"base --base
 default
-events-31 CATASQL_EVENT_INTERVAL=31
-threads-12 CATASQL_IO_THREADS=12"}
+cache-256 CATASQL_CACHE_MB=256
+storage-8 CATASQL_STORAGE_THREADS=8 CATASQL_JOURNAL_MB=2048"}
 srv() {
   ssh -n -i ~/.ssh/server_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR "ubuntu@$CATASQL_HOST" "cd catasql && $*"

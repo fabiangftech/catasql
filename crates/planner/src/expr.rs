@@ -18,7 +18,7 @@ use catasql_catalog::{DataType, Value};
 use catasql_core::{Error, Result, SqlState};
 use catasql_parser::ast::{self, BinaryOperator, UnaryOperator};
 
-use crate::literal::{Literal, coerce, natural, unsupported};
+use crate::literal::{Literal, cast_value, coerce, natural, unsupported};
 use crate::params::Params;
 
 /// Values a statement reads from its session.
@@ -31,6 +31,11 @@ pub trait EvalContext {
         self.user()
     }
     fn database(&self) -> &str;
+    /// The value of parameter `$n` (1-based) of a generic plan.
+    fn param(&self, n: usize) -> Option<&Value> {
+        let _ = n;
+        None
+    }
 }
 
 /// Context for evaluating expressions that never touch the session.
@@ -77,6 +82,14 @@ pub enum CmpOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Const(Value, DataType),
+    /// Parameter `$n` of a generic plan (see [`crate::plan_generic`]): the
+    /// client's value converted to `ty` when evaluated. `column` names the
+    /// assignment target, for error messages.
+    Param {
+        n: usize,
+        ty: DataType,
+        column: String,
+    },
     /// A column of the current row, by position.
     Column(usize, DataType),
     Session(SessionFn),
@@ -120,6 +133,7 @@ impl Expr {
     pub fn data_type(&self) -> DataType {
         match self {
             Expr::Const(_, t) | Expr::Column(_, t) | Expr::Neg(_, t) | Expr::Coalesce(_, t) => *t,
+            Expr::Param { ty, .. } => *ty,
             Expr::Arith { ty, .. } => *ty,
             Expr::Cast { to, .. } => *to,
             Expr::Session(_) | Expr::Concat(..) => DataType::Text,
@@ -137,7 +151,7 @@ impl Expr {
     pub fn is_constant(&self) -> bool {
         match self {
             Expr::Const(..) => true,
-            Expr::Column(..) | Expr::Session(_) => false,
+            Expr::Column(..) | Expr::Session(_) | Expr::Param { .. } => false,
             Expr::Neg(e, _) | Expr::Not(e) => e.is_constant(),
             Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => expr.is_constant(),
             Expr::Arith { left, right, .. }
@@ -152,10 +166,17 @@ impl Expr {
         }
     }
 
+    /// Whether a parameter of a generic plan appears anywhere in it.
+    pub fn has_params(&self) -> bool {
+        matches!(self, Expr::Param { .. }) || self.children().iter().any(|c| c.has_params())
+    }
+
     /// Direct sub-expressions.
     fn children(&self) -> Vec<&Expr> {
         match self {
-            Expr::Const(..) | Expr::Column(..) | Expr::Session(_) => Vec::new(),
+            Expr::Const(..) | Expr::Column(..) | Expr::Session(_) | Expr::Param { .. } => {
+                Vec::new()
+            }
             Expr::Neg(e, _) | Expr::Not(e) => vec![e],
             Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => vec![expr],
             Expr::Arith { left, right, .. }
@@ -190,7 +211,7 @@ impl Expr {
         let m = |e: &Expr| Box::new(e.map_columns(f));
         match self {
             Expr::Column(i, t) => Expr::Column(f(*i), *t),
-            Expr::Const(..) | Expr::Session(_) => self.clone(),
+            Expr::Const(..) | Expr::Session(_) | Expr::Param { .. } => self.clone(),
             Expr::Neg(e, t) => Expr::Neg(m(e), *t),
             Expr::Not(e) => Expr::Not(m(e)),
             Expr::Arith {
@@ -253,6 +274,7 @@ impl Expr {
                 Value::Bool(b) => b.to_string(),
                 other => other.to_string(),
             },
+            Expr::Param { n, .. } => format!("${n}"),
             Expr::Column(i, _) => names.get(*i).cloned().unwrap_or_else(|| format!("${i}")),
             Expr::Session(f) => match f {
                 SessionFn::Version => "version()".into(),
@@ -314,6 +336,10 @@ impl Expr {
     pub fn eval(&self, row: &[Value], ctx: &dyn EvalContext) -> Result<Value> {
         Ok(match self {
             Expr::Const(v, _) => v.clone(),
+            Expr::Param { n, ty, column } => {
+                let v = ctx.param(*n).ok_or_else(|| crate::params::missing(*n))?;
+                cast_value(v, *ty, column)?
+            }
             Expr::Column(i, _) => row[*i].clone(),
             Expr::Session(f) => Value::Text(match f {
                 SessionFn::Version => format!(
@@ -719,7 +745,7 @@ impl Binder<'_, '_, '_> {
             // also keeps PostgreSQL's error messages for bad input.
             Bound::Str(s) => Expr::Const(coerce(&Literal::Str(s), ty, column)?, ty),
             Bound::Null => Expr::Const(Value::Null, ty),
-            Bound::Param(n) => Expr::Const(self.params.resolve(n, ty, column)?, ty),
+            Bound::Param(n) => self.params.expr(n, ty, column)?,
             Bound::Typed(e) => e,
         };
         assign(e, ty, column)
@@ -734,11 +760,8 @@ impl Binder<'_, '_, '_> {
             }
             Bound::Null => Expr::Const(Value::Null, hint.unwrap_or(DataType::Text)),
             Bound::Param(n) => match hint {
-                Some(ty) => Expr::Const(self.params.resolve(n, ty, "?column?")?, ty),
-                None => {
-                    let (v, ty) = self.params.resolve_untyped(n)?;
-                    Expr::Const(v, ty)
-                }
+                Some(ty) => self.params.expr(n, ty, "?column?")?,
+                None => self.params.untyped_expr(n)?,
             },
         })
     }
@@ -876,7 +899,7 @@ impl Binder<'_, '_, '_> {
                 let e = match self.bind_inner(inner)? {
                     Bound::Str(s) => Expr::Const(coerce(&Literal::Str(s), to, "?column?")?, to),
                     Bound::Null => Expr::Const(Value::Null, to),
-                    Bound::Param(n) => Expr::Const(self.params.resolve(n, to, "?column?")?, to),
+                    Bound::Param(n) => self.params.expr(n, to, "?column?")?,
                     Bound::Typed(e) if e.data_type() == to => e,
                     Bound::Typed(e) => {
                         let from = e.data_type();

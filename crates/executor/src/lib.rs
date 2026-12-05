@@ -34,6 +34,8 @@ pub struct Prepared {
     pub statement: Option<Statement>,
     /// Parameter types and result columns.
     pub description: Described,
+    /// The generic plan of the last execution (shared by clones).
+    plan: exec::PlanCache,
 }
 
 /// One open database. Share it with `Arc` and open a session per client.
@@ -81,6 +83,7 @@ impl<E: KvEngine> Database<E> {
             state: TxnState::Idle,
             settings: settings::Settings::default(),
             identity,
+            principal: exec::PrincipalCache::default(),
             database: database.to_owned(),
         }
     }
@@ -207,6 +210,8 @@ pub struct Session<E: KvEngine> {
     state: TxnState<E>,
     settings: settings::Settings,
     identity: auth::Identity,
+    /// `current_user`'s privileges, cached per catalog version.
+    principal: exec::PrincipalCache,
     database: String,
 }
 
@@ -281,7 +286,7 @@ impl<E: KvEngine> Session<E> {
     /// returned [`Pending`] before the next statement: its commit must be
     /// visible to it.
     pub fn start(&mut self, stmt: &Statement) -> Result<Pending> {
-        self.execute_statement(stmt, &[], &[])
+        self.execute_statement(stmt, &[], &[], None)
     }
 
     /// An error inside an explicit transaction aborts it.
@@ -317,6 +322,7 @@ impl<E: KvEngine> Session<E> {
                     params: Vec::new(),
                     columns: None,
                 },
+                plan: exec::PlanCache::default(),
             });
         };
         let no_params = |columns| Described {
@@ -345,6 +351,7 @@ impl<E: KvEngine> Session<E> {
         Ok(Prepared {
             statement: Some(statement),
             description,
+            plan: exec::PlanCache::default(),
         })
     }
 
@@ -367,7 +374,7 @@ impl<E: KvEngine> Session<E> {
             .copied()
             .map(Some)
             .collect();
-        self.execute_statement(stmt, &types, params)
+        self.execute_statement(stmt, &types, params, Some(&prepared.plan))
     }
 
     fn change_identity(&mut self, change: auth::IdentityStatement) -> Result<Output> {
@@ -391,6 +398,7 @@ impl<E: KvEngine> Session<E> {
         stmt: &Statement,
         types: &[Option<DataType>],
         params: &[Value],
+        plan_cache: Option<&exec::PlanCache>,
     ) -> Result<Pending> {
         match stmt {
             Statement::StartTransaction { modes, .. } => {
@@ -457,9 +465,11 @@ impl<E: KvEngine> Session<E> {
                 }
                 let mut ctx = exec::Context {
                     identity: &self.identity,
+                    principal: &self.principal,
                     database: &self.database,
                     types,
                     params,
+                    plan_cache,
                     read_only: false,
                 };
                 match &mut self.state {

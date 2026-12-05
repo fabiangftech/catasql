@@ -1,0 +1,10 @@
+# A/B: 34b35d0 (base) vs. working tree: generic plans for prepared statements and a Principal cache keyed by catalog version, fjall reads at the snapshot seqno (no per-iterator registration), fdatasync, mimalloc.
+# default: CATASQL_CACHE_MB=8192 (as PostgreSQL's shared_buffers); cache-256: the default cache; storage-8: CATASQL_STORAGE_THREADS=8 CATASQL_JOURNAL_MB=2048.
+# run 20261205125413, 2026-12-05; same i4i.2xlarge server + c7i.2xlarge loadgen in one cluster placement group; fresh scale-10 data per config; 5 s warm-up + 20 s per cell, one sample; pgbench 16 -M prepared; ping = SELECT 1
+rtt_ms: 0.412 (ping avg of 50)
+
+config              ping:1      select:1     select:16     select:64     update:16     update:64       tpcb:64
+base                  6060          5533        100657        113735         13501         19683          2429
+default               9987          6613        135739        228149         19524         27271          4455
+cache-256             8696          8734        136725        232573         20387         28312          4492
+storage-8            10825          5869        133049        232249         20075         28435          4477

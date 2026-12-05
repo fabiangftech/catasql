@@ -212,14 +212,18 @@ impl Out<'_> {
                 }
             })
             .collect();
-        let key = |cols: &[usize], vals: &[catasql_catalog::Value]| {
+        let key = |cols: &[usize], vals: &[Expr]| {
             let parts: Vec<String> = cols
                 .iter()
                 .zip(vals)
                 .map(|(c, v)| {
                     let lit = match v {
-                        catasql_catalog::Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
-                        other => other.to_string(),
+                        Expr::Const(catasql_catalog::Value::Text(s), _) => {
+                            format!("'{}'", s.replace('\'', "''"))
+                        }
+                        Expr::Const(other, _) => other.to_string(),
+                        Expr::Param { n, .. } => format!("${n}"),
+                        other => other.render(&[]),
                     };
                     format!("{} = {lit}", t.columns[*c].name)
                 })

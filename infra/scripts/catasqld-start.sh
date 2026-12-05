@@ -16,7 +16,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-setenv=(--setenv=CATASQL_PASSWORD="${CATASQL_PASSWORD:-bench}")
+# The same memory budget as the bench's PostgreSQL (shared_buffers = 8GB).
+# Builds older than the flag ignore it.
+setenv=(--setenv=CATASQL_PASSWORD="${CATASQL_PASSWORD:-bench}" --setenv=CATASQL_CACHE_MB=8192)
 for kv in "$@"; do setenv+=(--setenv="$kv"); done
 sudo systemd-run -q --unit=catasqld --uid=ubuntu --property=LimitNOFILE=65536 "${setenv[@]}" \
   "$bin" --data-dir /data/catasql --listen 0.0.0.0:5432

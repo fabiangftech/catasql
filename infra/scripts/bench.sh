@@ -114,6 +114,7 @@ status=0
 echo "== catasqld"
 load 5432
 closed_loop catasql 5432 select update tpcb
+CLIENTS=1 closed_loop catasql 5432 ping # round trip floor: SELECT 1
 rate_select=$(( $(median_tps "$OUT/catasql.select.c$RATE_CLIENTS.r[0-9].txt") / 2 ))
 rate_update=$(( $(median_tps "$OUT/catasql.update.c$RATE_CLIENTS.r[0-9].txt") / 2 ))
 open_loop catasql 5432 select "$rate_select"
@@ -125,6 +126,7 @@ echo "== PostgreSQL 16 (default: READ COMMITTED)"
 load 5433
 psql "$(url 5433)" -X -q -c "VACUUM ANALYZE"
 closed_loop postgres 5433 select update tpcb
+CLIENTS=1 closed_loop postgres 5433 ping
 open_loop postgres 5433 select "$rate_select"
 open_loop postgres 5433 update "$rate_update"
 echo "== PostgreSQL 16 at REPEATABLE READ (CataSQL's default level)"

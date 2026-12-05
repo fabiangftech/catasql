@@ -47,7 +47,7 @@ sequenceDiagram
     Seq->>Seq: asignar commit_ts(A) y offsets para los eventos de A (next_offset[t,p]++)
     Seq->>Seq: validar B (incluye las escrituras de A)
     Seq->>Seq: asignar commit_ts(B)
-    Seq->>KV: write_batch([A, B], SyncAll) — un fsync para el grupo
+    Seq->>KV: write_batch([A, B], SyncData) — un fsync para el grupo
     KV-->>Seq: ok
     Seq-->>Tx1: committed(commit_ts A)
     Seq-->>Tx2: committed(commit_ts B)

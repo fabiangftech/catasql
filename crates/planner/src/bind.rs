@@ -836,8 +836,30 @@ pub(crate) fn scan(table: TableDef, filter: Option<Expr>) -> Result<Scan> {
     })
 }
 
+/// The key values of an access path, evaluated for one execution: `None`
+/// when a parameter makes the lookup impossible (NULL, or a value the
+/// column cannot hold), so no row matches.
+pub fn key_values(values: &[Expr], ctx: &dyn crate::EvalContext) -> Result<Option<Vec<Value>>> {
+    let mut out = Vec::with_capacity(values.len());
+    for e in values {
+        match e {
+            Expr::Const(v, _) => out.push(v.clone()),
+            other => match key_value(other.eval(&[], ctx)?, other.data_type()) {
+                KeyUse::Value(v) => out.push(v),
+                KeyUse::Never => return Ok(None),
+                KeyUse::NotKeyable => {
+                    return Err(Error::internal("parameter of a non-keyable type in a key"));
+                }
+            },
+        }
+    }
+    Ok(Some(out))
+}
+
 fn choose_access(table: &TableDef, filter: &Expr) -> Result<Access> {
-    let mut fixed: BTreeMap<usize, Value> = BTreeMap::new();
+    // Key values: constants (already converted to the column type) or
+    // parameters of the column's type, converted at execution.
+    let mut fixed: BTreeMap<usize, Expr> = BTreeMap::new();
     for c in filter.conjuncts() {
         if c.is_constant() {
             if !c.holds(&[], &NoSession)? {
@@ -853,25 +875,41 @@ fn choose_access(table: &TableDef, filter: &Expr) -> Result<Access> {
         else {
             continue;
         };
+        let usable = |o: &Expr| o.is_constant() || matches!(o, Expr::Param { .. });
         let (col, other) = match (left.as_ref(), right.as_ref()) {
-            (Expr::Column(i, _), o) if o.is_constant() => (*i, o),
-            (o, Expr::Column(i, _)) if o.is_constant() => (*i, o),
+            (Expr::Column(i, _), o) if usable(o) => (*i, o),
+            (o, Expr::Column(i, _)) if usable(o) => (*i, o),
             _ => continue,
         };
-        match key_value(other.eval(&[], &NoSession)?, table.columns[col].data_type) {
+        let ty = table.columns[col].data_type;
+        if let Expr::Param { ty: pty, .. } = other {
+            if *pty == ty && ty != DataType::Float8 {
+                // Several parameters for one column: any of them will do,
+                // since the filter is re-applied.
+                fixed.entry(col).or_insert_with(|| other.clone());
+            }
+            continue;
+        }
+        match key_value(other.eval(&[], &NoSession)?, ty) {
             KeyUse::Never => return Ok(Access::Empty),
             KeyUse::NotKeyable => {}
             KeyUse::Value(v) => {
-                if let Some(prev) = fixed.get(&col)
-                    && expr::compare(prev, &v) != Some(std::cmp::Ordering::Equal)
-                {
-                    return Ok(Access::Empty); // col = 1 AND col = 2
+                match fixed.get(&col) {
+                    Some(Expr::Const(prev, _))
+                        if expr::compare(prev, &v) != Some(std::cmp::Ordering::Equal) =>
+                    {
+                        return Ok(Access::Empty); // col = 1 AND col = 2
+                    }
+                    Some(Expr::Const(..)) => {}
+                    // A constant beats a parameter: it is known now.
+                    _ => {
+                        fixed.insert(col, Expr::Const(v, ty));
+                    }
                 }
-                fixed.insert(col, v);
             }
         }
     }
-    let pk: Option<Vec<Value>> = table
+    let pk: Option<Vec<Expr>> = table
         .primary_key
         .iter()
         .map(|k| fixed.get(k).cloned())
@@ -979,11 +1017,11 @@ mod tests {
     fn picks_primary_key_then_indexes() {
         assert_eq!(
             access("SELECT * FROM t WHERE id = 7"),
-            Access::Get(vec![Value::Int(7)])
+            Access::Get(vec![Expr::Const(Value::Int(7), DataType::Int4)])
         );
         assert_eq!(
             access("SELECT * FROM t WHERE 7.0 = id AND a = 'x'"),
-            Access::Get(vec![Value::Int(7)])
+            Access::Get(vec![Expr::Const(Value::Int(7), DataType::Int4)])
         );
         // Unique index fully fixed beats a longer non-unique prefix.
         assert_eq!(

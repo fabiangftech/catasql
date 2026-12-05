@@ -49,6 +49,14 @@ Cada nodo materializa sus filas. Es simple y alcanza para v0.1. La ejecución en
 
 Todas las lecturas pasan por la transacción, así que una transacción SERIALIZABLE las registra automáticamente ([Transacciones](/es/architecture/transactions.md)).
 
+### Sentencias preparadas y caché de planes
+
+Una sentencia preparada se enlaza una sola vez en un *plan genérico*: cada `$n` queda como una expresión de parámetro que se evalúa con los valores de cada ejecución, y una búsqueda por clave primaria o por índice sobre `col = $n` toma la clave del parámetro al ejecutar (una clave NULL no encuentra nada). Bind y Execute solo completan los valores, como hace PostgreSQL desde su sexta ejecución.
+
+La clave del caché es la **versión del catálogo**: el timestamp de commit de la última transacción que escribió el keyspace del catálogo (tablas, índices, roles, privilegios). Cualquier DDL, `GRANT` o cambio de roles invalida todos los planes guardados. Una transacción que cambió el catálogo, o cuyo snapshot es anterior al último cambio del catálogo, no usa el caché. La sesión guarda los privilegios de `current_user` con la misma versión; la verificación de privilegios igual corre en cada ejecución.
+
+Las sentencias que necesitan el valor de un parámetro al planificar (`LIMIT $1`) y `EXPLAIN` (que muestra los valores) se planifican en cada ejecución.
+
 ## EXPLAIN
 
 `EXPLAIN` imprime el árbol con el formato de texto de PostgreSQL, sin costos (todavía no hay modelo de costos). `EXPLAIN ANALYZE` ejecuta la consulta y agrega `(actual rows=N loops=1)` a cada nodo, y `Rows Removed by Filter` donde un filtro se muestra en su nodo. Se aceptan las opciones entre paréntesis (`ANALYZE`, `COSTS`, `VERBOSE`, `BUFFERS`, `TIMING`, `SUMMARY`, `SETTINGS`); solo `ANALYZE` cambia la salida.

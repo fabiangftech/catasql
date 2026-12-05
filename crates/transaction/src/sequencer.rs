@@ -54,6 +54,10 @@ enum Msg {
 pub(crate) struct Shared<E> {
     pub(crate) engine: Arc<E>,
     visible: AtomicU64,
+    /// Commit timestamp of the newest transaction that wrote the `Meta`
+    /// keyspace (catalog, roles, privileges). Stored before `visible` moves
+    /// past it, so a reader that sees `visible >= t` also sees this.
+    catalog: AtomicU64,
     poisoned: AtomicBool,
     sender: Mutex<Option<SyncSender<Msg>>>,
 }
@@ -61,6 +65,10 @@ pub(crate) struct Shared<E> {
 impl<E> Shared<E> {
     pub(crate) fn visible_ts(&self) -> Timestamp {
         Timestamp::from_raw(self.visible.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn catalog_ts(&self) -> Timestamp {
+        Timestamp::from_raw(self.catalog.load(Ordering::Acquire))
     }
 
     pub(crate) fn submit(&self, req: CommitRequest) -> Result<()> {
@@ -125,6 +133,8 @@ impl<E: KvEngine> TxnManager<E> {
         let shared = Arc::new(Shared {
             engine,
             visible: AtomicU64::new(last.raw()),
+            // Unknown after a restart: assume the catalog just changed.
+            catalog: AtomicU64::new(last.raw()),
             poisoned: AtomicBool::new(false),
             sender: Mutex::new(Some(tx)),
         });
@@ -215,6 +225,7 @@ fn commit_group<E: KvEngine>(
     let mut batch = WriteBatch::new();
     let mut outcomes: Vec<(Reply, Result<Timestamp>)> = Vec::with_capacity(group.len());
     let mut last_ts = None;
+    let mut catalog_ts = None;
 
     for req in group {
         let outcome = match find_conflict(&snap, recent, &req) {
@@ -230,6 +241,9 @@ fn commit_group<E: KvEngine>(
             )),
             Ok(None) => {
                 let ts = hlc.next(env.clock.now_millis());
+                if req.writes.keys().any(|(ks, _)| *ks == Keyspace::Meta) {
+                    catalog_ts = Some(ts);
+                }
                 for ((ks, key), value) in &req.writes {
                     batch.put(
                         *ks,
@@ -262,6 +276,9 @@ fn commit_group<E: KvEngine>(
                 reply.send(Err(err));
             }
             return;
+        }
+        if let Some(c) = catalog_ts {
+            shared.catalog.fetch_max(c.raw(), Ordering::Release);
         }
         shared.visible.store(ts.raw(), Ordering::Release);
     }

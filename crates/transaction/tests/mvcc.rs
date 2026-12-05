@@ -404,3 +404,35 @@ fn serializable_on_fjall() {
     let mgr = TxnManager::open(Arc::new(FjallEngine::open(dir.path()).unwrap()), env).unwrap();
     assert!(!write_skew(&mgr, Isolation::Serializable));
 }
+
+#[test]
+fn catalog_version_moves_only_with_meta_writes() {
+    // `catalog_version` relies on Meta sorting last in a write set.
+    assert_eq!(Keyspace::ALL.iter().max(), Some(&Keyspace::Meta));
+    let mgr = manager();
+    let v0 = mgr.begin().catalog_version().expect("clean snapshot");
+
+    let mut rows = mgr.begin();
+    rows.put(ROWS, key("a"), b"1".to_vec());
+    assert_eq!(rows.catalog_version(), Some(v0), "row writes are not DDL");
+    rows.commit().unwrap();
+    assert_eq!(mgr.begin().catalog_version(), Some(v0));
+
+    let old = mgr.begin();
+    let mut ddl = mgr.begin();
+    ddl.put(ROWS, key("b"), b"2".to_vec());
+    ddl.put(Keyspace::Meta, key("table"), b"def".to_vec());
+    assert_eq!(
+        ddl.catalog_version(),
+        None,
+        "own catalog writes bypass caches"
+    );
+    let ts = ddl.commit().unwrap();
+
+    assert_eq!(mgr.begin().catalog_version(), Some(ts));
+    assert_eq!(
+        old.catalog_version(),
+        Some(v0),
+        "an older snapshot keeps the version it saw"
+    );
+}
